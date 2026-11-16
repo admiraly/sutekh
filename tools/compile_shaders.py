@@ -32,7 +32,8 @@ SHADERS = ["mesh.vert", "mesh.frag", "line.vert", "line.frag", "pbr.vert", "pbr.
            "sky_cube.frag", "shadow.vert", "shadow.frag",
            "env_prefilter.frag", "fx_layer.vert", "fx_mesh.vert", "haze.frag",
            "flame.vert", "flame.frag", "particles.comp", "distortion.frag", "distortion_resolve.frag",
-           "sprite_2d.vert", "sprite_2d.frag"]
+           "sprite_2d.vert", "sprite_2d.frag",
+           "pbr_color.vert", "pbr_color.frag", "toon.vert", "toon_color.vert", "toon.frag"]
 # Shared sources pulled in with #include (GL_GOOGLE_include_directive); their hashes are recorded too.
 INCLUDES = ["frame.glsl", "fx_layers.glsl", "point_lights.glsl"]
 
