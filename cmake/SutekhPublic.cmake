@@ -14,6 +14,7 @@ set(_sutekh_public_libraries
     window su_window                  # window.h (Linux; SDL3 opened at run time)
     render su_render                  # render.h (Vulkan loader opened at run time)
     render_util su_render_util        # portable render helpers (render.h math, haze, lights, particles)
+    ui su_ui                          # ui.h (Clay-backed host UI, optional)
     asset su_asset                    # asset.h, dds.h (cooked packs)
     asset_import su_asset_import      # glTF importer (a stub that reports the missing importer without cgltf/stb)
     audio su_audio                    # audio.h, audio_asset.h, audio_spatial.h, audio_stream_async.h

@@ -27,3 +27,5 @@ __pycache__/
 /third_party/stb/
 # SDL3 headers fetched by tools/bootstrap_sdl3_headers.py (third_party/sdl3-headers.lock.json is tracked)
 /third_party/sdl3/
+# Clay headers fetched by tools/bootstrap_clay.py
+/third_party/clay/
