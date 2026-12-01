@@ -468,6 +468,20 @@ if(SUTEKH_HAVE_ASSET_IMPORT AND SUTEKH_BUILD_TESTS)
     target_link_libraries(test_asset_gltf PRIVATE su_asset_import)
     sutekh_apply_warnings(test_asset_gltf)
     add_test(NAME asset_gltf COMMAND test_asset_gltf "${CMAKE_CURRENT_BINARY_DIR}/asset_gltf_work")
+
+    add_executable(test_asset_image tests/asset/test_asset_image.c)
+    target_link_libraries(test_asset_image PRIVATE su_asset_import)
+    sutekh_apply_warnings(test_asset_image)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/asset_image_work")
+    add_test(NAME asset_image COMMAND test_asset_image WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/asset_image_work")
+    if(TARGET su_render)
+        target_link_libraries(test_asset_image PRIVATE su_render)
+        target_compile_definitions(test_asset_image PRIVATE SU_TEST_IMAGE_RENDER)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/render_image_work")
+        add_test(NAME render_image COMMAND test_asset_image --offscreen
+                 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/render_image_work")
+        set_tests_properties(render_image PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 # ---- assets on the GPU, effects and HUD (needs the renderer) ----

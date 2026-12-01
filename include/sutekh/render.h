@@ -159,6 +159,27 @@ SU_RENDER_API SuMat4f su_mat4f_from_quat(SuQuatf q);
  * space, y down). With a 32-bit float depth buffer this keeps precision from metres to hundreds of km. */
 SU_RENDER_API SuMat4f su_mat4f_perspective_rz(float fov_y_radians, float aspect, float near_z);
 
+/* Reversed-Z orthographic projection, y down. Supply left < right, bottom < top and 0 <= near_z < far_z.
+ * Camera-space z = -near_z maps to depth 1, z = -far_z maps to depth 0. */
+SU_RENDER_API SuMat4f su_mat4f_ortho_rz(float left, float right, float bottom, float top, float near_z, float far_z);
+
+typedef struct SuRay3f {
+    SuVec3f origin;
+    SuVec3f direction;
+} SuRay3f;
+
+/* Unprojects a continuous pointer position from the top-left viewport edge. Position and viewport dimensions
+ * must use the same units (logical or framebuffer pixels). Out-of-viewport positions extrapolate.
+ * view_proj = projection * view in the desired world or camera-relative frame. Set reversed_z for depth 1
+ * at near. Returns 1 with a near-plane origin and unit direction, or 0 without writing out on failure. */
+SU_RENDER_API int su_camera_screen_ray(SuMat4f view_proj, float x, float y, float width, float height,
+                                       int reversed_z, SuRay3f *out);
+
+/* Intersects a forward ray with the plane through plane_point with a nonzero plane_normal. The normal and
+ * ray direction need not be unit length. Returns 0 for parallel (including coplanar) or behind-origin hits.
+ * out_point may be NULL. On a miss it is left untouched. */
+SU_RENDER_API int su_ray_plane_intersect(SuRay3f ray, SuVec3f plane_point, SuVec3f plane_normal, SuVec3f *out_point);
+
 /* Frustum culling. Planes point inward: a point p is inside when dot(n, p) + d >= 0 for every plane. */
 typedef struct SuFrustum {
     float planes[6][4];
@@ -759,7 +780,8 @@ typedef struct SuRenderPak {
     uint32_t count;
     uint32_t meshes, textures, materials, models;
 } SuRenderPak;
-/* Uploads a validated pack. model_id 0 picks the first model in the pack. The pack must stay open until
+/* Uploads a validated pack. model_id 0 picks the first model, or leaves model zero for a texture-only pack.
+ * The pack must stay open until
  * su_render_pak_state returns READY (or FAILED). Textures whose format the device cannot sample are reported FAILED
  * and their materials keep the defaults. */
 SU_RENDER_API uint32_t su_render_upload_pak(SuRenderer *r, const SuAssetPak *pak, uint64_t model_id, SuRenderPak *out);

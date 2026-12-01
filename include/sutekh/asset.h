@@ -398,6 +398,15 @@ typedef struct SuAssetCookReport {
  * reason), SU_E_RESOURCE_LIMIT. */
 uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options, uint8_t **pak, size_t *pak_len,
                             SuAssetCookReport *report, char message[256]);
+/* Cooks one PNG or JPEG into a texture-only pack (free with free()). Supply a nonzero texture_id, for
+ * example su_asset_id("textures/ground"), and SU_TEX_RGBA8_SRGB or SU_TEX_RGBA8_UNORM as the source format.
+ * NO_MIPS keeps level 0 and BC selects BC1 for opaque pixels or BC3 for alpha, in the requested color space.
+ * max_texture_size is a refusal threshold (default 4096, hard limit 16384 per axis); name and lod_screen
+ * are unused. Encoded input is limited to 128 MiB and decoded RGBA8 to 64 MiB, checked before decoding.
+ * Returns SU_E_IO for file errors, SU_E_PARSE for bad images, SU_E_RESOURCE_LIMIT for oversized input or
+ * allocation failure, or SU_E_UNSUPPORTED_METHOD without importer dependencies. */
+uint32_t su_asset_cook_image(const char *path, uint64_t texture_id, uint32_t format, const SuAssetCookOptions *options,
+                             uint8_t **pak, size_t *pak_len, char message[256]);
 /* 1 when the library was built with the glTF importer. */
 int su_asset_import_available(void);
 
