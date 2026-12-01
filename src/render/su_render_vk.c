@@ -1058,6 +1058,7 @@ static VkShaderModule shader(SuRenderer *r, const uint32_t *code, size_t bytes) 
 #define VIN_FLAME 7
 #define VIN_HUD 5
 #define VIN_FXMESH 8
+#define VIN_SPRITE 9
 #define VIN_SHADOW 6 /* asset vertex position and the instance rows only (shadow casters) */
 
 #define BLEND_NONE 0
@@ -1204,6 +1205,14 @@ static int make_pipe(SuRenderer *r, const PipeSpec *s, VkPipeline *out) {
             attr(at, &na, location, 0, VK_FORMAT_R32G32B32A32_SFLOAT, location * 16u);
         }
         break;
+    case VIN_SPRITE:
+        bind[0].stride = sizeof(SpriteInstance);
+        bind[0].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        nb = 1;
+        for (uint32_t location = 0; location < 4u; location++) {
+            attr(at, &na, location, 0, VK_FORMAT_R32G32B32A32_SFLOAT, location * 16u);
+        }
+        break;
     case VIN_HUD:
         bind[0].stride = sizeof(SuHudVertex);
         nb = 1;
@@ -1316,6 +1325,8 @@ static int make_pipe(SuRenderer *r, const PipeSpec *s, VkPipeline *out) {
     } else if (s->layout == 5) {
         gi.layout = r->distortion_resolve_layout;
         gi.pDepthStencilState = NULL;
+    } else if (s->vin == VIN_SPRITE) {
+        gi.layout = r->sprite_layout;
     }
     gi.renderPass = s->post ? r->post_pass : s->shadow ? r->shadow_pass : r->scene_pass;
     gi.subpass = (uint32_t)s->subpass;
@@ -1500,6 +1511,20 @@ static int make_pipelines(SuRenderer *r) {
     s.layout = 5;
     s.subpass = 2;
     ok = ok && make_pipe(r, &s, &r->distortion_resolve_pipe);
+    for (i = 0; i < 3u && ok; i++) {
+        static const int blends[3] = {BLEND_ALPHA, BLEND_PREMUL, BLEND_ADD};
+        memset(&s, 0, sizeof s);
+        s.vs = su_shader_sprite_2d_vert;
+        s.vs_bytes = sizeof su_shader_sprite_2d_vert;
+        s.fs = su_shader_sprite_2d_frag;
+        s.fs_bytes = sizeof su_shader_sprite_2d_frag;
+        s.vin = VIN_SPRITE;
+        s.subpass = 3;
+        s.blend = blends[i];
+        ok = make_pipe(r, &s, &r->sprite_pipe[i][0]);
+        s.depth_test = 1;
+        ok = ok && make_pipe(r, &s, &r->sprite_pipe[i][1]);
+    }
     /* output pass */
     memset(&s, 0, sizeof s);
     s.vs = su_shader_fullscreen_vert;
@@ -1718,6 +1743,19 @@ static int make_layouts(SuRenderer *r, uint32_t material_sets) {
         fli.pushConstantRangeCount = 1;
         fli.pPushConstantRanges = &spc;
         if (r->f.vkCreatePipelineLayout(r->dev, &fli, NULL, &r->skycube_layout) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+    {
+        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(SuMat4f)};
+        VkPipelineLayoutCreateInfo li;
+        memset(&li, 0, sizeof li);
+        li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &r->tex_dsl;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &pc;
+        if (r->f.vkCreatePipelineLayout(r->dev, &li, NULL, &r->sprite_layout) != VK_SUCCESS) {
             return 0;
         }
     }
@@ -2023,6 +2061,140 @@ static int make_hud_pool(SuRenderer *r, Frame *fr) {
     pi.poolSizeCount = 1;
     pi.pPoolSizes = &ps;
     return r->f.vkCreateDescriptorPool(r->dev, &pi, NULL, &fr->hud_pool) == VK_SUCCESS;
+}
+
+/* Each slot's descriptors and mapped instance data are reused only after its fence. */
+static int prepare_sprite_storage(SuRenderer *r, Frame *fr) {
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (r->sprite_order == NULL) {
+        r->sprite_order = malloc(SU_RENDER_2D_MAX_SPRITES * sizeof *r->sprite_order);
+        if (r->sprite_order == NULL) return 0;
+    }
+    if (fr->sprites.buf == VK_NULL_HANDLE &&
+        !su_rvk_make_buffer(r, SU_RENDER_2D_MAX_SPRITES * sizeof(SpriteInstance),
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host, &fr->sprites)) {
+        su_rvk_free_buffer(r, &fr->sprites);
+        return 0;
+    }
+    if (fr->sprite_pool == VK_NULL_HANDLE) {
+        VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SU_RENDER_2D_MAX_BATCHES};
+        VkDescriptorPoolCreateInfo pi;
+        memset(&pi, 0, sizeof pi);
+        pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pi.maxSets = SU_RENDER_2D_MAX_BATCHES;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &size;
+        return r->f.vkCreateDescriptorPool(r->dev, &pi, NULL, &fr->sprite_pool) == VK_SUCCESS;
+    }
+    return r->f.vkResetDescriptorPool(r->dev, fr->sprite_pool, 0) == VK_SUCCESS;
+}
+
+static VkDescriptorSet sprite_texture_set(SuRenderer *r, Frame *fr, const SuRender2dBatch *batch) {
+    SuRenderHandle handle = batch->texture != 0u ? batch->texture : r->white_tex;
+    Res *texture = su_rvk_get(r, handle, RES_TEXTURE, NULL);
+    VkDescriptorSetAllocateInfo ai;
+    VkDescriptorSet set;
+    if (texture == NULL || texture->state != SU_RENDER_STATE_READY ||
+        texture->u.tex.layers != 1u || texture->u.tex.depth > 1u) return VK_NULL_HANDLE;
+    if (batch->filter == SU_RENDER_2D_LINEAR) {
+        VkFormatProperties props;
+        r->f.vkGetPhysicalDeviceFormatProperties(r->pd, texture->u.tex.vkfmt, &props);
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0u) {
+            return VK_NULL_HANDLE;
+        }
+    }
+    memset(&ai, 0, sizeof ai);
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = fr->sprite_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &r->tex_dsl;
+    if (r->f.vkAllocateDescriptorSets(r->dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    write_image_set(r, set, texture->u.tex.view,
+                    batch->filter == SU_RENDER_2D_LINEAR ? r->bloom_sampler : r->nearest);
+    return set;
+}
+
+static int sprite_order_cmp(const void *lhs, const void *rhs) {
+    const SpriteOrder *a = lhs;
+    const SpriteOrder *b = rhs;
+    if (a->layer != b->layer) return a->layer < b->layer ? -1 : 1;
+    return (a->index > b->index) - (a->index < b->index);
+}
+
+static void write_sprite(SpriteInstance *dst, const SuRender2dSprite *sprite, SuWorldPos origin, uint32_t blend) {
+    SuVec3f center = su_wpos_delta(sprite->pos, origin);
+    float c = cosf(sprite->rotation);
+    float s = sinf(sprite->rotation);
+    uint32_t flip_x = (sprite->flags & SU_RENDER_2D_FLIP_X) != 0u ? 2u : 0u;
+    uint32_t flip_y = (sprite->flags & SU_RENDER_2D_FLIP_Y) != 0u ? 2u : 0u;
+    dst->center_mode[0] = center.x + sprite->offset.x;
+    dst->center_mode[1] = center.y + sprite->offset.y;
+    dst->center_mode[2] = center.z + sprite->offset.z;
+    dst->center_mode[3] = (float)blend;
+    dst->axes[0] = c * sprite->size[0];
+    dst->axes[1] = s * sprite->size[0];
+    dst->axes[2] = -s * sprite->size[1];
+    dst->axes[3] = c * sprite->size[1];
+    dst->uv_rect[0] = sprite->uv_rect[flip_x];
+    dst->uv_rect[1] = sprite->uv_rect[1u + flip_y];
+    dst->uv_rect[2] = sprite->uv_rect[2u - flip_x];
+    dst->uv_rect[3] = sprite->uv_rect[3u - flip_y];
+    memcpy(dst->tint, sprite->tint, sizeof dst->tint);
+}
+
+static void draw_sprites(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, const SuRenderFrameDesc *f,
+                         const SuMat4f *scene_vp) {
+    VkDescriptorSet sets[SU_RENDER_2D_MAX_BATCHES];
+    VkPipeline pipes[SU_RENDER_2D_MAX_BATCHES];
+    SpriteOrder *order = r->sprite_order;
+    SpriteInstance *instances = fr->sprites.map;
+    uint32_t count = 0;
+    int ordered = 1;
+    VkDeviceSize zero = 0;
+    SuMat4f vp;
+    for (uint32_t b = 0; b < f->sprite_2d_batch_count; b++) {
+        const SuRender2dBatch *batch = &f->sprite_2d_batches[b];
+        uint32_t prior = 0;
+        if (batch->sprite_count == 0u) continue;
+        pipes[b] = r->sprite_pipe[batch->blend][(batch->flags & SU_RENDER_2D_DEPTH_TEST) != 0u];
+        /* Share sampler descriptors between ranges of the same atlas and filter, including across blend modes. */
+        for (; prior < b; prior++) {
+            const SuRender2dBatch *other = &f->sprite_2d_batches[prior];
+            if (other->sprite_count != 0u && other->texture == batch->texture && other->filter == batch->filter) break;
+        }
+        sets[b] = prior < b ? sets[prior] : sprite_texture_set(r, fr, batch);
+        if (sets[b] == VK_NULL_HANDLE) continue;
+        for (uint32_t i = batch->first_sprite; i < batch->first_sprite + batch->sprite_count; i++) {
+            int32_t layer = f->sprites_2d[i].sort_layer;
+            if (count != 0u && layer < order[count - 1u].layer) ordered = 0;
+            order[count++] = (SpriteOrder){layer, i, b};
+        }
+    }
+    r->stats.dropped += f->sprite_2d_count - count;
+    if (count == 0u) return;
+    if (!ordered) qsort(order, count, sizeof *order, sprite_order_cmp);
+    for (uint32_t i = 0; i < count; i++) {
+        write_sprite(&instances[i], &f->sprites_2d[order[i].index], f->camera.pos,
+                     f->sprite_2d_batches[order[i].batch].blend);
+    }
+    vp = f->sprite_2d_projection != NULL
+        ? su_mat4f_mul(*f->sprite_2d_projection, su_render_camera_view(&f->camera)) : *scene_vp;
+    r->f.vkCmdBindVertexBuffers(cmd, 0, 1, &fr->sprites.buf, &zero);
+    r->f.vkCmdPushConstants(cmd, r->sprite_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vp, &vp);
+    for (uint32_t first = 0; first < count;) {
+        uint32_t batch = order[first].batch;
+        uint32_t end = first + 1u;
+        while (end < count && pipes[order[end].batch] == pipes[batch] && sets[order[end].batch] == sets[batch]) {
+            end++;
+        }
+        r->f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[batch]);
+        r->f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->sprite_layout, 0, 1, &sets[batch], 0, NULL);
+        r->f.vkCmdDraw(cmd, 6, end - first, 0, first);
+        r->stats.sprite_2d_draws++;
+        first = end;
+    }
+    r->stats.sprites_2d_drawn = count;
+    r->stats.draws += r->stats.sprite_2d_draws;
 }
 
 static int make_frame_sets(SuRenderer *r) {
@@ -2603,6 +2775,10 @@ void su_render_destroy(SuRenderer *r) {
             if (fr->fx_pool != VK_NULL_HANDLE) {
                 r->f.vkDestroyDescriptorPool(r->dev, fr->fx_pool, NULL);
             }
+            if (fr->sprite_pool != VK_NULL_HANDLE) {
+                r->f.vkDestroyDescriptorPool(r->dev, fr->sprite_pool, NULL);
+            }
+            su_rvk_free_buffer(r, &fr->sprites);
             su_rvk_free_buffer(r, &fr->hud);
             if (fr->hud_pool != VK_NULL_HANDLE) {
                 r->f.vkDestroyDescriptorPool(r->dev, fr->hud_pool, NULL);
@@ -2646,6 +2822,15 @@ void su_render_destroy(SuRenderer *r) {
             all[3] = r->fx_pipe;
             all[4] = r->post_pipe;
             all[5] = r->hud_pipe;
+            for (uint32_t blend = 0; blend < 3u; blend++) {
+                for (uint32_t depth = 0; depth < 2u; depth++) {
+                    VkPipeline pipe = r->sprite_pipe[blend][depth];
+                    if (pipe != VK_NULL_HANDLE) r->f.vkDestroyPipeline(r->dev, pipe, NULL);
+                }
+            }
+            if (r->sprite_layout != VK_NULL_HANDLE) {
+                r->f.vkDestroyPipelineLayout(r->dev, r->sprite_layout, NULL);
+            }
             all[6] = r->bloom_down_pipe;
             all[7] = r->fxtex_pipe[0];
             all[8] = r->fxtex_pipe[1];
@@ -2785,6 +2970,7 @@ void su_render_destroy(SuRenderer *r) {
         r->f.vkDestroyInstance(r->inst, NULL);
     }
     unload_loader(&r->f);
+    free(r->sprite_order);
     free(r->sorted);
     free(r->items);
     free(r->order);
@@ -3372,6 +3558,9 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     }
     collect_gpu_time(r, fr);
     if (!su_rvk_particles_prepare(r, fr, in->scene)) return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "particle buffers");
+    if (in->scene != NULL && in->scene->sprite_2d_count != 0u && !prepare_sprite_storage(r, fr)) {
+        return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "sprite instance buffers or descriptors");
+    }
     if (!r->offscreen) {
         /* Bounded (SuRenderDesc.acquire_timeout_us): a compositor that stops releasing images (a hidden window
          * without a "suspended" report) must not block the host loop; such a frame is skipped like a minimized one,
@@ -3749,6 +3938,10 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     if (n_items > 0u) {
         su_rvk_scene_draw(r, fr, cmd, n_items, 2, in->scene);
+    }
+    r->stats.sprites_2d_drawn = r->stats.sprite_2d_draws = 0;
+    if (in->scene != NULL && in->scene->struct_size == sizeof *in->scene && in->scene->sprite_2d_count != 0u) {
+        draw_sprites(r, fr, cmd, in->scene, &in->scene_vp);
     }
     if (n_fx > 0u) {
         r->f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->scene_layout, 0, 1, &fr->frame_set, 0, NULL);
@@ -4170,6 +4363,40 @@ static float vlen(SuVec3f v) {
     return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
 }
 
+static int sprites_valid(const SuRenderFrameDesc *f) {
+    uint32_t covered = 0;
+    if (f->sprite_2d_count == 0u) return f->sprite_2d_batch_count == 0u;
+    if (f->sprites_2d == NULL || f->sprite_2d_batches == NULL ||
+        f->sprite_2d_count > SU_RENDER_2D_MAX_SPRITES || f->sprite_2d_batch_count > SU_RENDER_2D_MAX_BATCHES) return 0;
+    if (f->sprite_2d_projection != NULL) {
+        for (uint32_t i = 0; i < 16u; i++) {
+            if (!isfinite(f->sprite_2d_projection->m[i])) return 0;
+        }
+    }
+    for (uint32_t b = 0; b < f->sprite_2d_batch_count; b++) {
+        const SuRender2dBatch *batch = &f->sprite_2d_batches[b];
+        if (batch->first_sprite != covered || batch->sprite_count > f->sprite_2d_count - covered ||
+            batch->filter > SU_RENDER_2D_LINEAR || batch->blend > SU_RENDER_2D_ADDITIVE ||
+            (batch->flags & ~SU_RENDER_2D_DEPTH_TEST) != 0u || batch->reserved != 0u ||
+            (batch->flags != 0u && f->sprite_2d_projection != NULL)) return 0;
+        covered += batch->sprite_count;
+    }
+    if (covered != f->sprite_2d_count) return 0;
+    for (uint32_t i = 0; i < f->sprite_2d_count; i++) {
+        const SuRender2dSprite *s = &f->sprites_2d[i];
+        if (!isfinite(s->offset.x) || !isfinite(s->offset.y) || !isfinite(s->offset.z) ||
+            !isfinite(s->size[0]) || !isfinite(s->size[1]) || s->size[0] <= 0.0f || s->size[1] <= 0.0f ||
+            !isfinite(s->rotation) || (s->flags & ~(SU_RENDER_2D_FLIP_X | SU_RENDER_2D_FLIP_Y)) != 0u ||
+            s->uv_rect[0] > s->uv_rect[2] || s->uv_rect[1] > s->uv_rect[3] || s->tint[3] > 1.0f) return 0;
+        for (uint32_t c = 0; c < 4u; c++) {
+            if (!(s->uv_rect[c] >= 0.0f && s->uv_rect[c] <= 1.0f) || !isfinite(s->tint[c]) || s->tint[c] < 0.0f) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     FrameIn in;
     SuMat4f view;
@@ -4178,17 +4405,22 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     SuVec3f sd;
     SuVec3f up;
     float len;
-    if (r == NULL || f == NULL || (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V12_SIZE) ||
+    if (r == NULL || f == NULL ||
+        (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V13_SIZE &&
+         f->struct_size != SU_RENDER_FRAME_DESC_V12_SIZE) ||
         (f->objects == NULL && f->object_count > 0u) ||
         (f->debug_instances == NULL && f->debug_instance_count > 0u) || (f->lines == NULL && f->line_vertex_count > 0u) ||
         (f->fx == NULL && f->fx_vertex_count > 0u) || (f->hud == NULL && f->hud_vertex_count > 0u) ||
         (f->fx_tex == NULL && f->fx_tex_vertex_count > 0u) || (f->fx_batches == NULL && f->fx_batch_count > 0u) ||
-        (f->struct_size == sizeof *f && f->hud_batches == NULL && f->hud_batch_count > 0u) ||
+        (f->struct_size >= SU_RENDER_FRAME_DESC_V13_SIZE && f->hud_batches == NULL && f->hud_batch_count > 0u) ||
         (f->haze == NULL && f->haze_count > 0u) || f->haze_count > SU_HAZE_MAX_VOLUMES ||
         !isfinite(f->distortion_cube_intensity) || f->distortion_cube_intensity < 0.0f ||
         f->output_alpha > SU_RENDER_OUTPUT_ALPHA_PREMULTIPLIED ||
         !isfinite(f->time_seconds) || !(f->camera.fov_y > 0.0f && f->camera.fov_y < 3.1f) || !(f->camera.near_z > 0.0f)) {
         return SU_E_INVALID_ARGUMENT;
+    }
+    if (f->struct_size == sizeof *f && !sprites_valid(f)) {
+        return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid 2D sprite instances, batches or projection");
     }
     l = &f->light;
     {
@@ -4272,7 +4504,7 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     in.fx_count = f->fx_vertex_count;
     in.hud = f->hud;
     in.hud_count = f->hud_vertex_count;
-    if (f->struct_size == sizeof *f) {
+    if (f->struct_size >= SU_RENDER_FRAME_DESC_V13_SIZE) {
         in.hud_batches = f->hud_batches;
         in.hud_batch_count = f->hud_batch_count;
     }

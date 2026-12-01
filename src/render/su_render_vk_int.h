@@ -194,6 +194,22 @@ typedef struct Buffer {
     VkDeviceSize size;
 } Buffer;
 
+typedef struct SpriteInstance {
+    float center_mode[4];
+    float axes[4];
+    float uv_rect[4];
+    float tint[4];
+} SpriteInstance;
+
+typedef struct SpriteOrder {
+    int32_t layer;
+    uint32_t index;
+    uint32_t batch;
+} SpriteOrder;
+
+_Static_assert(sizeof(SpriteInstance) == 64u, "sprite vertex input layout");
+_Static_assert(sizeof(SuRender2dSprite) == 88u && sizeof(SuRender2dBatch) == 32u, "sprite input ABI");
+
 typedef struct Frame {
     VkCommandBuffer cmd;
     VkFence fence;
@@ -214,6 +230,8 @@ typedef struct Frame {
     VkDescriptorPool fx_pool; /* one sampler set per textured batch, reset every frame */
     Buffer hud;
     VkDescriptorPool hud_pool; /* one sampler set per textured HUD batch, reset every frame */
+    Buffer sprites;
+    VkDescriptorPool sprite_pool;
     Buffer ubo;           /* FrameUbo */
     Buffer staging;       /* upload_budget bytes */
     VkDescriptorSet frame_set;
@@ -515,6 +533,9 @@ struct SuRenderer {
     VkPipeline post_pipe;
     VkPipeline hud_pipe;
     VkPipeline hud_tex_pipe;
+    VkPipelineLayout sprite_layout;
+    VkPipeline sprite_pipe[3][2];
+    SpriteOrder *sprite_order;
     VkSampler samplers[9];              /* linear, mipmapped, by wrap S * 3 + wrap T */
     VkSampler nearest;
     VkDescriptorSet post_set;

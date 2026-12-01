@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 13u
+#define SU_RENDER_API_VERSION 14u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -951,6 +951,46 @@ typedef struct SuRenderPointLight {
     float radius;
 } SuRenderPointLight;
 
+/* World-space XY quads centered at pos + offset. Rotation is counterclockwise around +Z.
+ * uv_rect is (u_left, v_top, u_right, v_bottom), normalized with v increasing down the image.
+ * RGB tint is nonnegative, linear, and may exceed 1 for bloom. Alpha is linear coverage in [0,1].
+ * A LINEAR-filtered atlas should leave gutters around adjacent cells to prevent bleeding. */
+#define SU_RENDER_2D_FLIP_X 1u
+#define SU_RENDER_2D_FLIP_Y 2u
+#define SU_RENDER_2D_NEAREST 0u
+#define SU_RENDER_2D_LINEAR 1u
+#define SU_RENDER_2D_STRAIGHT 0u
+#define SU_RENDER_2D_PREMULTIPLIED 1u
+#define SU_RENDER_2D_ADDITIVE 2u
+#define SU_RENDER_2D_DEPTH_TEST 1u
+#define SU_RENDER_2D_MAX_SPRITES 65536u
+#define SU_RENDER_2D_MAX_BATCHES 256u
+
+typedef struct SuRender2dSprite {
+    SuWorldPos pos;
+    SuVec3f offset;                    /* world-space float offset from pos */
+    float size[2];                     /* positive width and height in world units */
+    float rotation;                    /* radians */
+    float uv_rect[4];
+    float tint[4];
+    int32_t sort_layer;                /* ascending across all batches; ties retain submission order */
+    uint32_t flags;                    /* SU_RENDER_2D_FLIP_* */
+} SuRender2dSprite;
+
+/* Batches partition the sprite array in order, without gaps or overlaps. Invalid ranges, options,
+ * or counts beyond the limits above reject the frame. Adjacent sorted instances
+ * with identical state share a draw. Depth testing uses reversed Z and leaves scene depth untouched.
+ * Straight and additive expect straight texture RGB. Premultiplied expects RGB already premultiplied
+ * in linear space. Additive scales RGB by coverage and preserves destination alpha. */
+typedef struct SuRender2dBatch {
+    SuRenderHandle texture;            /* READY 2D texture, or 0 for white; unavailable textures are skipped */
+    uint32_t first_sprite, sprite_count;
+    uint32_t filter;                   /* SU_RENDER_2D_NEAREST or SU_RENDER_2D_LINEAR, base mip, clamp to edge */
+    uint32_t blend;                    /* SU_RENDER_2D_STRAIGHT, SU_RENDER_2D_PREMULTIPLIED or SU_RENDER_2D_ADDITIVE */
+    uint32_t flags;                    /* optional SU_RENDER_2D_DEPTH_TEST */
+    uint32_t reserved;                 /* zero */
+} SuRender2dBatch;
+
 #define SU_RENDER_OUTPUT_ALPHA_OPAQUE 0u
 #define SU_RENDER_OUTPUT_ALPHA_PREMULTIPLIED 1u
 
@@ -1005,13 +1045,23 @@ typedef struct SuRenderFrameDesc {
     float distortion_cube_intensity;
     uint32_t output_alpha;
     /* ---- API 13: textured 2D HUD batches and per-batch scissor rects. Fields after this line need
-     * struct_size == sizeof(SuRenderFrameDesc); SU_RENDER_FRAME_DESC_V12_SIZE is API 12 and earlier. ---- */
+     * struct_size >= SU_RENDER_FRAME_DESC_V13_SIZE; SU_RENDER_FRAME_DESC_V12_SIZE is API 12 and earlier. ---- */
     const SuHudBatch *hud_batches;
     /* At most 512 nonempty, valid, visible batches are drawn per frame; later batches are skipped.
      * Empty batches are ignored. */
     uint32_t hud_batch_count;
+    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size == sizeof(SuRenderFrameDesc).
+     * Sprites blend after 3D meshes and before effects, bloom, and HUD. ---- */
+    const SuRender2dSprite *sprites_2d;
+    const SuRender2dBatch *sprite_2d_batches;
+    uint32_t sprite_2d_count, sprite_2d_batch_count; /* both zero disables sprite processing */
+    /* NULL uses the scene projection. Supply a reversed-Z projection such as su_mat4f_ortho_rz for
+     * standalone orthographic sprites. Depth-tested sprites must use the scene projection.
+     * The camera still needs its usual orientation, fov_y and near_z for the rest of the frame. */
+    const SuMat4f *sprite_2d_projection;
 } SuRenderFrameDesc;
 #define SU_RENDER_FRAME_DESC_V12_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, hud_batches))
+#define SU_RENDER_FRAME_DESC_V13_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, sprites_2d))
 
 /* Draws one camera-relative frame: procedural sky (or clear colour), PBR-lite opaque, masked and blended object
  * meshes, debug instances and lines, additive effects into an RGBA16F target; then tonemapping to the sRGB output
@@ -1032,7 +1082,7 @@ typedef struct SuRenderStats {
     uint32_t draws;                /* draw calls of the last frame */
     uint32_t instances;            /* debug instances drawn */
     uint32_t line_vertices;        /* line vertices drawn */
-    uint32_t dropped;              /* anything beyond a capacity, not drawn (instances, lines, fx, hud, draw instances) */
+    uint32_t dropped;              /* capacity drops and sprites whose atlas is unavailable */
     uint32_t swapchain_recreations;
     uint32_t validation_enabled;   /* 1 when VK_LAYER_KHRONOS_validation was requested and found */
     uint32_t validation_errors;    /* messages of error severity from the validation layer (0 when not enabled) */
@@ -1085,6 +1135,8 @@ typedef struct SuRenderStats {
     uint32_t distortion_draws;
     uint32_t hud_batches_drawn;
     uint32_t hud_batches_skipped;
+    uint32_t sprites_2d_drawn;         /* instances submitted in sprite draws */
+    uint32_t sprite_2d_draws;          /* instanced Vulkan draws, also included in draws */
 } SuRenderStats;
 
 /* Draws one debug frame: instances (any order; sorted by mesh internally) and line-list vertices with the given
