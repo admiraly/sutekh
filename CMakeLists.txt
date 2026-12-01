@@ -341,6 +341,10 @@ if(SUTEKH_NATIVE)
     # Windows) must not fail the -Werror build of our own translation units that include them.
     target_include_directories(su_asmjit SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/asmjit")
     target_compile_definitions(su_asmjit PUBLIC ASMJIT_STATIC ASMJIT_NO_AARCH64 ASMJIT_NO_UJIT)
+    # windows-2025-vs2026 (20261123.321.1) ships MSVC STL 14.52 (asserting Clang >= 22 via STL1000) alongside
+    # LLVM Clang 20.1.8; allow compiling C++20 AsmJit/su_native units with Clang on Windows.
+    target_compile_definitions(su_asmjit PUBLIC
+        $<$<AND:$<PLATFORM_ID:Windows>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>>:_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH>)
     set_target_properties(su_asmjit PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(su_asmjit PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-w>)
 

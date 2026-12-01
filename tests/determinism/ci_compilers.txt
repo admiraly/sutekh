@@ -10,4 +10,4 @@ linux-gcc GNU 15.2.0
 linux-clang Clang 21.1.8
 windows-clang Clang 20.1.8
 windows-clang-native Clang 20.1.8
-windows-msvc MSVC 19.51.36260
+windows-msvc MSVC 19.52.37029
