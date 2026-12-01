@@ -184,9 +184,17 @@ void su_rvk_scene_build(SuRenderer *r, Frame *fr, const SuRenderFrameDesc *f, co
                 memcpy(it->inst.r1, &m[4], sizeof it->inst.r1);
                 memcpy(it->inst.r2, &m[8], sizeof it->inst.r2);
                 memcpy(it->inst.tint, obj->tint, sizeof it->inst.tint);
-                it->inst.extra[0] = obj->emissive;
-                it->inst.extra[1] = it->inst.extra[2] = it->inst.extra[3] = 0.0f;
+                it->inst.emission[0] = obj->emissive;
+                it->inst.emission[1] = it->inst.emission[2] = it->inst.emission[3] = 1.0f;
+                if ((obj->flags & SU_RENDER_OBJECT_EMISSIVE_TINT) != 0u) {
+                    memcpy(&it->inst.emission[1], obj->emissive_tint, sizeof obj->emissive_tint);
+                }
                 memcpy(it->inst.light_mask, light_mask, sizeof light_mask);
+                memset(it->inst.paint, 0, sizeof it->inst.paint);
+                if (it->kind != 0u && obj->paint_layer >= 1u && obj->paint_layer <= 4u) {
+                    memcpy(it->inst.paint, obj->paint_color, sizeof obj->paint_color);
+                    it->inst.paint[3] = (float)obj->paint_layer;
+                }
                 r->order[n] = n;
                 n++;
             }
@@ -606,7 +614,9 @@ static float gather_casters(SuRenderer *r, const SuRenderFrameDesc *f, float pro
                 memcpy(it->inst.r1, &m[4], sizeof it->inst.r1);
                 memcpy(it->inst.r2, &m[8], sizeof it->inst.r2);
                 memset(it->inst.tint, 0, sizeof it->inst.tint);
-                memset(it->inst.extra, 0, sizeof it->inst.extra);
+                memset(it->inst.emission, 0, sizeof it->inst.emission);
+                memset(it->inst.light_mask, 0, sizeof it->inst.light_mask);
+                memset(it->inst.paint, 0, sizeof it->inst.paint);
                 r->sorder[*n] = *n;
                 (*n)++;
             }

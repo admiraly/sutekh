@@ -15,8 +15,9 @@ layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec4 v_tangent;
 layout(location = 3) in vec4 v_uv;
 layout(location = 4) in vec4 v_tint;
-layout(location = 5) in float v_emissive;
+layout(location = 5) flat in vec4 v_emission;
 layout(location = 6) flat in uvec4 v_light_mask;
+layout(location = 7) flat in vec4 v_paint;
 
 layout(set = 1, binding = 0) uniform sampler2D t_albedo;     // sRGB
 layout(set = 1, binding = 1) uniform sampler2D t_normal;     // linear, rg
@@ -123,7 +124,7 @@ void main() {
     for (uint i = 0u; i < pt.b.x; i++) {
         uint k = (pt.b.y >> (8u * i)) & 0xFFu;
         float w = clamp(mask[k], 0.0, 1.0) * clamp(pt.layer[k].mop.y, 0.0, 1.0);
-        vec3 c = pt.layer[k].color_rough.rgb;
+        vec3 c = uint(v_paint.w) == k + 1u ? v_paint.rgb : pt.layer[k].color_rough.rgb;
         float lr = pt.layer[k].color_rough.w;
         float lm = pt.layer[k].mop.x;
         uint fl = uint(pt.layer[k].mop.z + 0.5);
@@ -158,7 +159,7 @@ void main() {
 
     vec4 gtex = texture(t_glow, uv_of(5u));
     vec3 gmap = ((pt.b.w >> 16) & 1u) != 0u ? vec3(pick(gtex, (pt.b.w >> 8) & 0xFFu)) : gtex.rgb;
-    vec3 emit = gmap * glow_c * glow_i * v_emissive;
+    vec3 emit = gmap * glow_c * glow_i * v_emission.x * v_emission.yzw;
 
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) {
