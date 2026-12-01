@@ -223,6 +223,13 @@ static void test_creation_validation(void) {
     CHECK(su_net_session_create(NULL, &s) == SU_E_INVALID_ARGUMENT && s == NULL);
     CHECK(su_net_session_create(&d, NULL) == SU_E_INVALID_ARGUMENT);
 
+    d.struct_size = SU_NET_SESSION_DESC_V1_SIZE;
+    d.snapshot_capacity = 4096u; /* outside the v1 descriptor */
+    CHECK(su_net_session_create(&d, &s) == SU_OK);
+    CHECK(su_net_snapshot_send(s, 1u, 1u, 0u, NULL, 0u) == SU_E_RESOURCE_LIMIT);
+    su_net_session_destroy(s);
+    d.snapshot_capacity = 0u;
+
     d.struct_size = sizeof d - 1u;
     CHECK(su_net_session_create(&d, &s) == SU_E_INVALID_ARGUMENT);
     d.struct_size = sizeof d;

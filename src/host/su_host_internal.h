@@ -97,6 +97,8 @@ struct SuHostWorld {
     HostRecord *recs;              /* ascending tick */
     uint32_t rec_count;
     uint32_t rec_cap;
+    SuHostInput *catchup_writes;    /* three in_max slices: retained writes, merge scratch, decode scratch */
+    uint32_t catchup_in_use;
     SuEnts *rb_ents[SU_HOST_MAX_TABLES]; /* scratch for su_host_snapshot_restore_inplace (allocated on first use) */
     SuEventLog *rb_log;
     uint32_t stepped;              /* su_host_step ran at least one tick */

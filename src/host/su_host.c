@@ -1281,8 +1281,11 @@ void su_host_world_destroy(SuHostWorld *w) {
         return;
     }
     for (i = 0; i < w->rec_count; i++) {
-        free(w->recs[i].writes);
+        if (w->recs[i].writes != w->catchup_writes) {
+            free(w->recs[i].writes);
+        }
     }
+    free(w->catchup_writes);
     free(w->recs);
     free(w->in_cells);
     free(w->in_vals);
@@ -1736,9 +1739,17 @@ static HostRecord *find_record(const SuHostWorld *w, uint64_t tick) {
     return NULL;
 }
 
+static void free_record_writes(SuHostWorld *w, SuHostInput *writes) {
+    if (writes == w->catchup_writes) {
+        w->catchup_in_use = 0u;
+    } else {
+        free(writes);
+    }
+}
+
 static void drop_record(SuHostWorld *w, HostRecord *r) {
     uint32_t i = (uint32_t)(r - w->recs);
-    free(r->writes);
+    free_record_writes(w, r->writes);
     memmove(&w->recs[i], &w->recs[i + 1u], (size_t)(w->rec_count - i - 1u) * sizeof *w->recs);
     w->rec_count--;
 }
@@ -1767,6 +1778,7 @@ static uint32_t queue_writes(SuHostWorld *w, uint64_t tick, const SuHostInput *i
     uint32_t have;
     uint32_t i;
     uint64_t now = su_world_tick(w->w);
+    int fixed;
 
     if (tick < now || tick - now >= SU_HOST_INPUT_WINDOW) {
         return set_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX, tick,
@@ -1790,7 +1802,14 @@ static uint32_t queue_writes(SuHostWorld *w, uint64_t tick, const SuHostInput *i
         return set_err(err, SU_E_RESOURCE_LIMIT, UINT32_MAX, tick, "more than %u writes for one tick",
                        (unsigned)SU_HOST_INPUT_MAX_WRITES);
     }
-    merged = malloc((size_t)(have + count > 0u ? have + count : 1u) * sizeof *merged);
+    fixed = w->catchup_writes != NULL && tick == now &&
+            (!w->catchup_in_use || (r != NULL && r->writes == w->catchup_writes)) &&
+            (r != NULL || w->rec_count < w->rec_cap);
+    if (fixed && have + count > w->in_max) {
+        return set_err(err, SU_E_RESOURCE_LIMIT, UINT32_MAX, tick, "current-tick input scratch exhausted");
+    }
+    merged = fixed ? w->catchup_writes + w->in_max
+                   : malloc((size_t)(have + count > 0u ? have + count : 1u) * sizeof *merged);
     if (merged == NULL) {
         return set_err(err, SU_E_RESOURCE_LIMIT, UINT32_MAX, tick, "allocation failed");
     }
@@ -1800,12 +1819,27 @@ static uint32_t queue_writes(SuHostWorld *w, uint64_t tick, const SuHostInput *i
     if (count > 0u) {
         memcpy(merged + have, in, (size_t)count * sizeof *merged);
     }
-    qsort(merged, have + count, sizeof *merged, input_qcmp);
+    if (fixed) {
+        /* The retained prefix is sorted. Network frames carry only a small number of writes. */
+        for (i = have; i < have + count; i++) {
+            SuHostInput value = merged[i];
+            uint32_t at = i;
+            while (at > 0u && input_cmp(&merged[at - 1u], &value) > 0) {
+                merged[at] = merged[at - 1u];
+                at--;
+            }
+            merged[at] = value;
+        }
+    } else {
+        qsort(merged, have + count, sizeof *merged, input_qcmp);
+    }
     for (i = 1; i < have + count; i++) {
         if (input_cmp(&merged[i - 1u], &merged[i]) == 0) {
             uint32_t slot = SU_ENTITY_SLOT(merged[i].entity);
             uint32_t field = merged[i].field_id;
-            free(merged);
+            if (!fixed) {
+                free(merged);
+            }
             return set_err(err, SU_E_INVALID_ARGUMENT, field, tick, "slot %u field %u is written twice for tick %llu",
                            (unsigned)slot, (unsigned)field, (unsigned long long)tick);
         }
@@ -1831,9 +1865,15 @@ static uint32_t queue_writes(SuHostWorld *w, uint64_t tick, const SuHostInput *i
         memset(r, 0, sizeof *r);
         r->tick = tick;
     } else {
-        free(r->writes);
+        free_record_writes(w, r->writes);
     }
-    r->writes = merged;
+    if (fixed) {
+        memcpy(w->catchup_writes, merged, (size_t)(have + count) * sizeof *merged);
+        r->writes = w->catchup_writes;
+        w->catchup_in_use = 1u;
+    } else {
+        r->writes = merged;
+    }
     r->count = have + count;
     r->cap = have + count;
     return SU_OK;
@@ -1853,7 +1893,7 @@ void su_host_input_clear(SuHostWorld *w, uint64_t from_tick) {
         return;
     }
     while (w->rec_count > 0u && w->recs[w->rec_count - 1u].tick >= from_tick) {
-        free(w->recs[w->rec_count - 1u].writes);
+        free_record_writes(w, w->recs[w->rec_count - 1u].writes);
         w->rec_count--;
     }
 }
@@ -1895,6 +1935,7 @@ uint32_t su_host_input_push_encoded(SuHostWorld *w, const uint8_t *buf, size_t l
     uint32_t n;
     uint32_t i;
     uint32_t st;
+    int fixed;
 
     clear_err(err);
     if (w == NULL || buf == NULL) {
@@ -1908,7 +1949,11 @@ uint32_t su_host_input_push_encoded(SuHostWorld *w, const uint8_t *buf, size_t l
     if (n > SU_HOST_INPUT_MAX_WRITES || len != HOST_INPUT_HEADER + (size_t)n * HOST_INPUT_ENTRY) {
         return set_err(err, SU_E_PARSE, UINT32_MAX, tick, "input record length does not match its count");
     }
-    in = malloc((size_t)(n > 0u ? n : 1u) * sizeof *in);
+    fixed = w->catchup_writes != NULL && tick == su_host_tick(w);
+    if (fixed && n > w->in_max) {
+        return set_err(err, SU_E_RESOURCE_LIMIT, UINT32_MAX, tick, "current-tick decode scratch exhausted");
+    }
+    in = fixed ? w->catchup_writes + 2u * w->in_max : malloc((size_t)(n > 0u ? n : 1u) * sizeof *in);
     if (in == NULL) {
         return set_err(err, SU_E_RESOURCE_LIMIT, UINT32_MAX, tick, "allocation failed");
     }
@@ -1918,12 +1963,16 @@ uint32_t su_host_input_push_encoded(SuHostWorld *w, const uint8_t *buf, size_t l
         in[i].field_id = rd_u32(p + 8);
         in[i].value = rd_u32(p + 12);
         if (i > 0u && input_cmp(&in[i - 1u], &in[i]) >= 0) {
-            free(in);
+            if (!fixed) {
+                free(in);
+            }
             return set_err(err, SU_E_PARSE, i, tick, "input record writes are not in canonical order");
         }
     }
     st = queue_writes(w, tick, in, n, err);
-    free(in);
+    if (!fixed) {
+        free(in);
+    }
     return st;
 }
 
@@ -2900,6 +2949,44 @@ static uint32_t rollback_scratch(SuHostWorld *w) {
     return SU_OK;
 }
 
+uint32_t su_host_snapshot_prepare_catchup(SuHostWorld *w) {
+    SuWorld *tables[SU_HOST_MAX_TABLES];
+    uint32_t i;
+    uint32_t st;
+    if (w == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    st = rollback_scratch(w);
+    if (st != SU_OK) {
+        return st;
+    }
+    if (w->rec_cap == 0u) {
+        w->recs = malloc(sizeof *w->recs);
+        if (w->recs == NULL) {
+            return SU_E_RESOURCE_LIMIT;
+        }
+        w->rec_cap = 1u;
+    }
+    if (w->catchup_writes == NULL) {
+        size_t count = w->in_max != 0u ? (size_t)w->in_max * 3u : 1u;
+        w->catchup_writes = malloc(count * sizeof *w->catchup_writes);
+        if (w->catchup_writes == NULL) {
+            return SU_E_RESOURCE_LIMIT;
+        }
+    }
+    for (i = 0u; i < w->sched.count; i++) {
+        const SuSysEntry *entry = &w->sched.sys[i];
+        if (entry->mod->uses_entity_ops || entry->host_event_cap != 0u) {
+            uint32_t t;
+            for (t = 0u; t < w->table_count; t++) {
+                tables[t] = w->tabs[t].w;
+            }
+            return su_ent_prepare_ticks_tables(tables, w->table_count, &w->sched, w->sched.ent);
+        }
+    }
+    return SU_OK;
+}
+
 uint32_t su_host_snapshot_restore_inplace(SuHostWorld *w, const uint8_t *buf, size_t len, SuHostError *err) {
     SnapLayout L;
     uint32_t t;
@@ -3118,8 +3205,13 @@ uint32_t su_host_memory(const SuHostWorld *w, SuHostMemory *out) {
     /* Queued input records (issue 140: the earlier claim left them out): the record array, which grows with the
      * queue, and each record's write array (cap entries, freed when the record is consumed). */
     m.queued_inputs = (uint64_t)w->rec_cap * (uint64_t)sizeof(HostRecord);
+    if (w->catchup_writes != NULL) {
+        m.queued_inputs += (w->in_max != 0u ? (uint64_t)w->in_max * 3u : 1u) * sizeof(SuHostInput);
+    }
     for (t = 0; t < w->rec_count; t++) {
-        m.queued_inputs += (uint64_t)w->recs[t].cap * (uint64_t)sizeof(SuHostInput);
+        if (w->recs[t].writes != w->catchup_writes) {
+            m.queued_inputs += (uint64_t)w->recs[t].cap * (uint64_t)sizeof(SuHostInput);
+        }
     }
     /* su_host_snapshot_restore_inplace's scratch (allocated by its first call, never freed before destruction):
      * one entity table per table and the event log. */
