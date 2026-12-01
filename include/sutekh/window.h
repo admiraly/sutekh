@@ -47,7 +47,7 @@ extern "C" {
 #endif
 
 #define SU_WINDOW_API
-#define SU_WINDOW_API_VERSION 2u
+#define SU_WINDOW_API_VERSION 3u
 
 typedef struct SuWindow SuWindow;
 
@@ -92,6 +92,7 @@ typedef struct SuWindowEvents {
     uint32_t pointer_inside;   /* 1 while the pointer is inside the window client area, 0 outside or unknown */
     float pixel_density;       /* drawable pixels per window coordinate; multiply pointer_x and pointer_y by
                                   pixel_density to convert window coordinates to framebuffer/drawable pixels */
+    SuInputText text;          /* committed text for this poll, owned by the caller */
 } SuWindowEvents;
 
 /* Processes every pending window-system event: window state, and keyboard, mouse and gamepad events into the
@@ -111,6 +112,17 @@ SU_WINDOW_API uint32_t su_window_set_cursor_visible(SuWindow *w, int visible);
  * relative mouse mode. Cursor visibility and relative mode keep their independent settings. SU_E_INVALID_ARGUMENT if w is
  * NULL; SU_E_UNSUPPORTED_METHOD if the window system refuses it. */
 SU_WINDOW_API uint32_t su_window_set_mouse_confine(SuWindow *w, int confined);
+
+/* Opts into OS text entry for this window (off by default). Text and key state are
+ * delivered through the usual poll. Returns SU_E_UNSUPPORTED_METHOD without a window
+ * or when the platform refuses the request. */
+SU_WINDOW_API uint32_t su_window_set_text_input(SuWindow *w, int on);
+/* Clipboard get reports the required capacity including NUL. Pass out = NULL and
+ * capacity = 0 to query it. An undersized buffer returns SU_E_RESOURCE_LIMIT with an
+ * empty string. Clipboard unavailable or no window returns SU_E_UNSUPPORTED_METHOD.
+ * Set takes a NUL-terminated UTF-8 string. */
+SU_WINDOW_API uint32_t su_window_get_clipboard_text(SuWindow *w, char *out, size_t capacity, size_t *required);
+SU_WINDOW_API uint32_t su_window_set_clipboard_text(SuWindow *w, const char *text);
 
 SU_WINDOW_API void su_window_set_title(SuWindow *w, const char *title);
 /* Requests a size (window coordinates), minimizes or restores. Requests: the window system may refuse or delay

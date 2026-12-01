@@ -11,9 +11,11 @@
 #include <windowsx.h>
 #include <xinput.h>
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "platform/su_input_text.h"
 #include "platform/su_platform.h"
 #include "sutekh/input.h"
 
@@ -36,6 +38,9 @@ struct SuInputWin32 {
     LONG abs_y;
     int tracking_mouse;
     uint32_t cursor_hide_calls;
+    int text_input;
+    uint32_t text_high_surrogate;
+    SuInputText text;
 };
 
 static uint64_t now_ns(void) {
@@ -160,6 +165,7 @@ void su_input_win32_set_focus(SuInputWin32 *c, int focused) {
         c->st.mouse_buttons = 0;
         c->st.flags |= SU_INPUT_FLAG_FOCUS_LOST;
         c->have_abs = 0;
+        c->text_high_surrogate = 0u;
     }
     c->st.focused = focused ? 1u : 0u;
 }
@@ -274,7 +280,6 @@ uint32_t su_input_win32_feed_raw(SuInputWin32 *c, const void *rawinput, size_t l
 }
 
 int su_input_win32_message(SuInputWin32 *c, void *hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam) {
-    (void)hwnd;
     if (c == NULL) {
         return 0;
     }
@@ -290,6 +295,12 @@ int su_input_win32_message(SuInputWin32 *c, void *hwnd, uint32_t msg, uintptr_t 
         }
         return 1;
     }
+    case WM_CHAR:
+        if (c->text_input && (HWND)hwnd == c->hwnd && wparam <= UINT16_MAX) {
+            uint32_t repeat = (uint32_t)((uintptr_t)lparam & 0xffffu);
+            su_input_text_utf16(&c->text, &c->text_high_surrogate, (uint32_t)wparam, repeat != 0u ? repeat : 1u);
+        }
+        return 0;
     case WM_MOUSEMOVE: {
         RECT client;
         POINT pos;
@@ -329,6 +340,121 @@ int su_input_win32_message(SuInputWin32 *c, void *hwnd, uint32_t msg, uintptr_t 
     default:
         return 0;
     }
+}
+
+uint32_t su_input_win32_set_text_input(SuInputWin32 *c, int on) {
+    if (c == NULL || c->own_window || !IsWindowUnicode(c->hwnd)) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    c->text_input = on != 0;
+    if (!c->text_input) {
+        memset(&c->text, 0, sizeof c->text);
+        c->text_high_surrogate = 0u;
+    }
+    return SU_OK;
+}
+
+uint32_t su_input_win32_take_text(SuInputWin32 *c, SuInputText *out) {
+    if (out == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (c == NULL || c->own_window || !IsWindowUnicode(c->hwnd)) {
+        memset(out, 0, sizeof *out);
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    *out = c->text;
+    memset(&c->text, 0, sizeof c->text);
+    return SU_OK;
+}
+
+static uint32_t clipboard_read(HANDLE handle, char *out, size_t capacity, size_t *required) {
+    const WCHAR *wide = (const WCHAR *)GlobalLock(handle);
+    size_t units = GlobalSize(handle) / sizeof(WCHAR);
+    size_t len = 0u;
+    uint32_t status = SU_E_PARSE;
+    if (wide == NULL) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    while (len < units && wide[len] != L'\0') {
+        ++len;
+    }
+    if (len < units && len < (size_t)INT_MAX) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)len + 1, NULL, 0, NULL, NULL);
+        if (n > 0) {
+            *required = (size_t)n;
+            if (out == NULL) {
+                status = SU_OK;
+            } else if (capacity < (size_t)n) {
+                status = SU_E_RESOURCE_LIMIT;
+            } else if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)len + 1, out, n, NULL, NULL) == n) {
+                status = SU_OK;
+            } else {
+                out[0] = '\0';
+            }
+        }
+    }
+    GlobalUnlock(handle);
+    return status;
+}
+
+uint32_t su_input_win32_get_clipboard_text(SuInputWin32 *c, char *out, size_t capacity, size_t *required) {
+    uint32_t status;
+    if (required == NULL || (out == NULL) != (capacity == 0u)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    *required = 0u;
+    if (out != NULL) {
+        out[0] = '\0';
+    }
+    if (c == NULL || c->own_window || !IsWindow(c->hwnd) || !OpenClipboard(c->hwnd)) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+        status = handle != NULL ? clipboard_read(handle, out, capacity, required) : SU_E_UNSUPPORTED_METHOD;
+    } else {
+        *required = 1u;
+        status = SU_OK;
+    }
+    CloseClipboard();
+    return status;
+}
+
+uint32_t su_input_win32_set_clipboard_text(SuInputWin32 *c, const char *text) {
+    HGLOBAL handle;
+    WCHAR *wide;
+    int units;
+    int written;
+    uint32_t status = SU_E_UNSUPPORTED_METHOD;
+    if (c == NULL || c->own_window || !IsWindow(c->hwnd)) {
+        return status;
+    }
+    if (text == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (units == 0) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    handle = GlobalAlloc(GMEM_MOVEABLE, (size_t)units * sizeof(WCHAR));
+    if (handle == NULL) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    wide = (WCHAR *)GlobalLock(handle);
+    if (wide != NULL) {
+        written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, units);
+        GlobalUnlock(handle);
+        if (written == units && OpenClipboard(c->hwnd)) {
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle) != NULL) {
+                status = SU_OK; /* the system now owns the allocation */
+            }
+            CloseClipboard();
+        }
+    }
+    if (status != SU_OK) {
+        GlobalFree(handle);
+    }
+    return status;
 }
 
 void su_input_win32_pump(SuInputWin32 *c) {

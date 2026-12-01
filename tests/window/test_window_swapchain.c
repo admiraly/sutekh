@@ -6,6 +6,7 @@
  * (stubbed surface capabilities), request a minimize (and on X11 a restore; Wayland has no unminimize request), and
  * print the evidence: video driver, device, present mode, frames, recreations, size, timings.
  * --x11: also require the X11 driver (the Xvfb registration).
+ * --clipboard: exercise text input and replace the clipboard on an isolated display.
  * --no-display: with WAYLAND_DISPLAY, DISPLAY, XDG_RUNTIME_DIR and SDL_VIDEO_DRIVER removed, su_window_create must
  * fail with SU_E_UNSUPPORTED_METHOD and a reason, renderer descriptors with bad window fields must be refused, and
  * offscreen rendering must still work (also through an API 11 sized descriptor).
@@ -182,9 +183,11 @@ static int no_display(void) {
     wd.width = 320;
     wd.struct_size = 4;
     CHECK(su_window_create(&wd, &w, msg) == SU_E_INVALID_ARGUMENT);
-    CHECK(SU_WINDOW_API_VERSION == 2u);
+    CHECK(SU_WINDOW_API_VERSION == 3u);
     CHECK(su_window_set_cursor_visible(NULL, 0) == SU_E_INVALID_ARGUMENT);
     CHECK(su_window_set_mouse_confine(NULL, 1) == SU_E_INVALID_ARGUMENT);
+    CHECK(su_window_set_text_input(w, 1) == SU_E_UNSUPPORTED_METHOD);
+    CHECK(su_window_set_clipboard_text(w, "hello") == SU_E_UNSUPPORTED_METHOD);
 
     /* bad window fields are refused before any Vulkan work */
     memset(&d, 0, sizeof d);
@@ -238,8 +241,28 @@ static int no_display(void) {
     return g_fail == 0 ? 0 : 1;
 }
 
+static void test_clipboard(SuWindow *w) {
+    const char value[] = "Sutekh \xc3\xa9 \xf0\x9f\x98\x80";
+    char out[sizeof value];
+    size_t required = 0;
+    SuWindowEvents ev;
+    CHECK(su_window_set_text_input(w, 1) == SU_OK);
+    CHECK(su_window_set_text_input(w, 1) == SU_OK);
+    CHECK(su_window_poll(w, &ev) == SU_OK && ev.text.bytes == 0u && ev.text.utf8[0] == '\0');
+    CHECK(su_window_set_text_input(w, 0) == SU_OK);
+    CHECK(su_window_set_clipboard_text(w, value) == SU_OK);
+    CHECK(su_window_set_clipboard_text(w, "\xf4\x90\x80\x80") == SU_E_INVALID_ARGUMENT);
+    CHECK(su_window_get_clipboard_text(w, NULL, 0u, &required) == SU_OK && required == sizeof value);
+    CHECK(su_window_get_clipboard_text(w, out, 1u, &required) == SU_E_RESOURCE_LIMIT &&
+          out[0] == '\0' && required == sizeof value);
+    CHECK(su_window_get_clipboard_text(w, out, sizeof out, &required) == SU_OK && strcmp(out, value) == 0);
+    CHECK(su_window_set_clipboard_text(w, "") == SU_OK);
+    CHECK(su_window_get_clipboard_text(w, out, sizeof out, &required) == SU_OK && out[0] == '\0' && required == 1u);
+}
+
 int main(int argc, char **argv) {
     int want_x11 = 0;
+    int clipboard = 0;
     uint32_t frames = 120;
     SuRenderDeviceInfo devs[8];
     uint32_t ndev = 0;
@@ -263,6 +286,8 @@ int main(int argc, char **argv) {
             return no_display();
         } else if (strcmp(argv[i], "--x11") == 0) {
             want_x11 = 1;
+        } else if (strcmp(argv[i], "--clipboard") == 0) {
+            clipboard = 1;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < (uint32_t)argc) {
             frames = (uint32_t)strtoul(argv[++i], NULL, 10);
         }
@@ -305,6 +330,9 @@ int main(int argc, char **argv) {
            (unsigned)info.window_system, (double)info.pixel_density);
     if (want_x11) {
         CHECK(strcmp(info.video_driver, "x11") == 0 && info.window_system == SU_RENDER_WINDOW_XLIB);
+    }
+    if (clipboard) {
+        test_clipboard(run.w);
     }
     memset(&d, 0, sizeof d);
     d.struct_size = sizeof d;

@@ -8,6 +8,7 @@
  * Usage: test_window_events   (run from the repository root: it reads examples/input/default_map.json) */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +18,7 @@
 #include <SDL3/SDL_events.h>
 
 #include "platform/su_window_sdl3_int.h"
-#include "sutekh/input.h"
+#include "sutekh/window.h"
 
 static long g_checks = 0;
 static long g_fail = 0;
@@ -375,10 +376,65 @@ static void test_record_identity(void) {
     CHECK(ra.buttons != 0u && ra.axes[0] != 0 && ra.axes[3] != 0);
 }
 
+static void test_text(void) {
+    SuInputText text = {0};
+    SDL_Event e = {0};
+    char almost_full[SU_INPUT_TEXT_CAPACITY - 1u];
+    e.type = SDL_EVENT_TEXT_INPUT;
+    e.text.windowID = 2;
+    e.text.timestamp = 10;
+    e.text.text = "A\xc3\xa9\xe7\x8c\xab\xf0\x9f\x98\x80";
+    su_window_sdl3_collect_text(&text, &e, 1, 10);
+    su_window_sdl3_collect_text(&text, &e, 2, 11);
+    CHECK(text.bytes == 0u && text.utf8[0] == '\0');
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    CHECK(text.bytes == 10u && strcmp(text.utf8, e.text.text) == 0);
+    /* Overlong encodings, surrogate, out-of-range scalar, and an incomplete tail. */
+    e.text.text = "\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80" "B\xe2";
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    CHECK(text.bytes == 11u && strcmp(text.utf8 + 10u, "B") == 0);
+
+    memset(&text, 0, sizeof text);
+    memset(almost_full, 'a', sizeof almost_full - 1u);
+    almost_full[sizeof almost_full - 1u] = '\0';
+    e.text.text = almost_full;
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    CHECK(text.bytes == 254u && text.truncated == 0u);
+    e.text.text = "\xc3\xa9";
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    e.text.text = "z";
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    CHECK(text.bytes == 254u && text.truncated == 1u && strcmp(text.utf8, almost_full) == 0);
+
+    e = key(SDL_SCANCODE_BACKSPACE, 1);
+    e.key.repeat = true;
+    CHECK(tr(&e) == 1u && g_out[0].type == SU_INPUT_EV_KEY && g_out[0].value == 1);
+    su_window_sdl3_collect_text(&text, &e, 2, 10);
+    CHECK(text.bytes == 254u);
+}
+
+static void test_missing_backend(void) {
+    SuWindowDesc desc = {0};
+    SuWindow *w = NULL;
+    char message[256];
+    char text[] = "stale";
+    size_t required = 42u;
+    desc.struct_size = sizeof desc;
+    desc.width = desc.height = 64u;
+    CHECK(setenv("SUTEKH_SDL3_LIBRARY", "/dev/null/sutekh-missing-SDL3.so", 1) == 0);
+    CHECK(su_window_create(&desc, &w, message) == SU_E_UNSUPPORTED_METHOD && w == NULL && message[0] != '\0');
+    CHECK(su_window_set_text_input(w, 1) == SU_E_UNSUPPORTED_METHOD);
+    CHECK(su_window_set_clipboard_text(w, "hello") == SU_E_UNSUPPORTED_METHOD);
+    CHECK(su_window_get_clipboard_text(w, text, sizeof text, &required) == SU_E_UNSUPPORTED_METHOD);
+    CHECK(text[0] == '\0' && required == 0u);
+}
+
 int main(void) {
     test_keys_mouse();
     test_pads();
     test_record_identity();
+    test_text();
+    test_missing_backend();
     printf("test_window_events: %ld checks, %ld failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

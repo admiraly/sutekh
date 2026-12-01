@@ -296,7 +296,7 @@ if(NOT SUTEKH_VULKAN_INCLUDE STREQUAL "")
         find_program(SUTEKH_XVFB_RUN xvfb-run)
         if(SUTEKH_XVFB_RUN)
             add_test(NAME window_swapchain_xvfb COMMAND "${SUTEKH_XVFB_RUN}" -a -s "-screen 0 1280x800x24"
-                     env -u WAYLAND_DISPLAY SDL_VIDEO_DRIVER=x11 $<TARGET_FILE:test_window_swapchain> --x11)
+                     env -u WAYLAND_DISPLAY SDL_VIDEO_DRIVER=x11 $<TARGET_FILE:test_window_swapchain> --x11 --clipboard)
             set_tests_properties(window_swapchain_xvfb PROPERTIES SKIP_RETURN_CODE 77)
         else()
             message(STATUS "Sutekh window: xvfb-run not found; window_swapchain_xvfb not registered")
