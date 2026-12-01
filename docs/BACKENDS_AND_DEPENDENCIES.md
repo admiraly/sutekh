@@ -130,4 +130,23 @@ name in `SuAudioDeviceInfo` carries SDL's driver in parentheses. Footprint: one 
 grows by it; a process that opens no device never loads SDL. The device timing and underrun mapping is in
 `docs/AUDIO_DEVICE_LATENCY.md`.
 
+## 9. Offline HUD fonts (issue 191)
+
+The asset cooker uses Pillow 12.3.0 (MIT-CMU) with FreeType and RAQM, and fontTools 4.62.1 (MIT).
+These are development-only Python dependencies installed explicitly from PyPI. No dependency is
+vended, downloaded by Sutekh, or linked into the runtime. Pair kerning is sampled by the same
+layout engine that provides the individual advances, and fontTools supplies the face cmap and
+vertical metrics. Build and run from cooked packs without Python.
+
+Pin the cooker environment when reproducing a pack: the Python package versions are checked by the
+script, and native rasterizer versions may differ by wheel or platform. Record the input font hash,
+package artifact hashes and FreeType/RAQM versions with shipped build inputs. Update the pins after
+reviewing license and dependency changes and comparing cooked content. The smoke test for the first
+implementation used FreeType 2.14.3 and RAQM 0.10.1.
+
+The SUF1 resource stores one byte per atlas texel plus 32 bytes per glyph and 8 bytes per nonzero
+kerning pair. Upload expands coverage to the existing RGBA8 HUD texture format. A runtime TTF/OTF
+parser would remove the offline step but add a parser and rasterizer to the shipped application.
+See [Scalable HUD fonts](HUD_FONTS.md) for the cooking and upload path.
+
 Sources: [SOURCE_NOTES.md](SOURCE_NOTES.md).

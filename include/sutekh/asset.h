@@ -7,7 +7,7 @@
  *        cgltf and stb_image are present: tools/bootstrap_asset_deps.py)
  *     -> pack bytes (format below; written to disk by tools such as examples/asset/asset_cook)
  *     -> su_asset_pak_open (library su_asset, always built, no third-party code): full validation, then zero-copy
- *        views of meshes, textures, materials and models
+ *        views of meshes, textures, materials, models and HUD fonts
  *     -> the renderer uploads them asynchronously (sutekh/render.h, su_render_upload_pak).
  *
  * Pack format, version 1 (all integers little-endian; floats IEEE-754 binary32):
@@ -24,7 +24,8 @@
  * (materials -> textures, meshes -> materials, models -> meshes); with SU_ASSET_PAK_VERIFY_ENTRIES also every
  * payload hash (a second pass over the bytes). A pack that opens is safe to hand to the renderer.
  *
- * Payload layouts (version 1 of each type) are the structs below, written as-is.
+ * Payload layouts (version 1 of each type) are the structs below, written as-is, except
+ * HUD fonts, whose SUF1 byte layout is specified in docs/HUD_FONTS.md.
  *
  * Threading: a pack is immutable after open and may be read from any thread. The loader runs one worker thread. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
@@ -47,6 +48,7 @@ extern "C" {
 #define SU_ASSET_TEXTURE 2u
 #define SU_ASSET_MATERIAL 3u
 #define SU_ASSET_MODEL 4u
+#define SU_ASSET_HUD_FONT 5u
 
 /* Stable resource id of a name: the first 8 bytes (little-endian) of SHA-256("sutekh.asset.v1:" + name), with 0
  * mapped to 1 (0 means "none"). The importer names resources "<asset>/mesh/<mesh>", "<asset>/tex/<image>.<srgb|
@@ -293,6 +295,7 @@ typedef struct SuAssetModelView {
 /* ---- reading packs ---- */
 
 typedef struct SuAssetPak SuAssetPak;
+struct SuHudFont;
 
 typedef struct SuAssetEntry {
     uint64_t id;
@@ -330,6 +333,9 @@ uint32_t su_asset_pak_material(const SuAssetPak *pak, uint64_t id, SuAssetMateri
 uint32_t su_asset_pak_paint(const SuAssetPak *pak, uint64_t id, SuAssetPaint *out);
 uint32_t su_asset_pak_model(const SuAssetPak *pak, uint64_t id, SuAssetModelView *out);
 
+/* Borrows a validated font from the pack. Use sutekh/hud_font.h for the complete view type. */
+uint32_t su_asset_pak_hud_font(const SuAssetPak *pak, uint64_t id, struct SuHudFont *out);
+
 /* ---- writing packs (the importer uses this; hosts can cook procedural content with it too) ---- */
 
 typedef struct SuAssetWriter SuAssetWriter;
@@ -348,6 +354,8 @@ uint32_t su_asset_writer_add_material(SuAssetWriter *w, uint64_t id, const SuAss
  * permutation, channels, texture colour spaces are checked when the pack is opened). */
 uint32_t su_asset_writer_add_paint_material(SuAssetWriter *w, uint64_t id, const SuAssetMaterial *m, const SuAssetPaint *p);
 uint32_t su_asset_writer_add_model(SuAssetWriter *w, uint64_t id, const SuAssetModelNode *nodes, uint32_t node_count);
+/* Copies a validated SUF1 font payload into the writer. */
+uint32_t su_asset_writer_add_hud_font(SuAssetWriter *w, uint64_t id, const void *bytes, size_t size);
 /* Builds the pack (entries sorted by id) into a malloc'd buffer the caller frees with free(). The writer is left
  * empty and reusable. */
 uint32_t su_asset_writer_finish(SuAssetWriter *w, uint8_t **bytes, size_t *len);

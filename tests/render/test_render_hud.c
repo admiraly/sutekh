@@ -1,6 +1,7 @@
 /* Textured 2D HUD batches, per-batch nearest/linear sampling, scissor clipping, mixed font + sprite draw order,
  * skipped invalid batches, and V12 frame-descriptor compatibility, rendered offscreen and checked pixel by pixel.
- * Usage: test_render_hud [--no-validation]   (exit 77 without a usable Vulkan device) */
+ * Usage: test_render_hud [--no-validation] [--font-pack PATH RESOURCE_NAME]
+ * Exit 77 without a usable Vulkan device. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
@@ -14,6 +15,8 @@
 
 #include "sutekh/asset.h"
 #include "sutekh/render.h"
+#include "sutekh/hud_font.h"
+#include "hud_font_fixture.h"
 
 static long g_checks = 0;
 static long g_fail = 0;
@@ -518,6 +521,106 @@ static void test_skips_and_compat(void) {
     printf("hud skips and compat: bad handles/ranges, invalid args, fallback and V12 struct_size ok\n");
 }
 
+static void test_font_atlas(void) {
+    uint8_t bytes[FONT_BYTES], rgba[FONT_W * FONT_H * 4u];
+    SuHudFont font;
+    SuRenderHandle texture;
+    SuHudVertex vertices[54];
+    SuHud hud;
+    SuHudBatch batch;
+
+    fixture_font(bytes);
+    CHECK(su_hud_font_open(bytes, sizeof bytes, &font) == SU_OK);
+    CHECK(su_hud_font_rgba(&font, rgba, sizeof rgba) == SU_OK);
+    texture = make_tex_ex(SU_TEX_RGBA8_UNORM, FONT_W, FONT_H, 1, rgba, 1);
+    for (uint32_t scale = 1; scale <= 2; ++scale) {
+        SuHudTextStyle style = {8, (float)scale, 0, UINT32_MAX};
+        /* Each fixture glyph lights a distinct column. The first five extend below the baseline. */
+        static const uint32_t glyph_column[] = {0, 1, 2, 0, 1, 0, 1, 2, 2};
+        su_hud_begin(&hud, vertices, 54, W, H);
+        batch = su_hud_font_draw(&hud, &font, texture, 8, 8, style, FONT_TEXT);
+        CHECK(batch.vertex_count == 54);
+        CHECK(render_hud_frame(&hud, &batch, 1, NULL, SU_RENDER_OUTPUT_ALPHA_OPAQUE, g_img));
+        for (uint32_t i = 0; i < 9; ++i) {
+            uint32_t x = (8u + i * 4u + glyph_column[i]) * scale;
+            uint32_t y = (i < 5 ? 15u : 8u) * scale;
+            CHECK(px(g_img, x, y)[0] > 115u);
+            CHECK(px(g_img, x, (i < 5 ? 16u : 14u) * scale)[0] < 110u);
+            CHECK(px(g_img, (8u + i * 4u + 3u) * scale + scale - 1u, y)[0] < 110u);
+        }
+        CHECK(rgb_near(px(g_img, 1, 1), 0, 0, 0, 2));
+    }
+    CHECK(su_render_release(g_r, texture) == SU_OK);
+}
+
+/* Optional end-to-end smoke check for a locally cooked face with the fixture's character coverage. */
+static void test_cooked_font(const char *path, const char *name) {
+    SuAssetPak *pack = NULL;
+    SuHudFont font;
+    uint8_t *rgba;
+    SuRenderHandle texture;
+    char message[256] = {0};
+    uint32_t status = su_asset_pak_open_file(path, &pack, message);
+    CHECK(status == SU_OK);
+    if (status != SU_OK) {
+        fprintf(stderr, "%s: %s\n", path, message);
+        return;
+    }
+    status = su_asset_pak_hud_font(pack, su_asset_id(name), &font);
+    CHECK(status == SU_OK);
+    if (status != SU_OK) {
+        su_asset_pak_close(pack);
+        return;
+    }
+    rgba = malloc((size_t)font.width * font.height * 4u);
+    CHECK(rgba != NULL);
+    if (rgba == NULL) {
+        su_asset_pak_close(pack);
+        return;
+    }
+    CHECK(su_hud_font_rgba(&font, rgba, (size_t)font.width * font.height * 4u) == SU_OK);
+    texture = make_tex_ex(SU_TEX_RGBA8_UNORM, font.width, font.height, 1, rgba, 1);
+    free(rgba);
+    for (uint32_t scale = 1; scale <= 2; ++scale) {
+        static const char text[] = "gjpqy\n" "\xc3\xa4\xc3\xb6\xc3\xbc\xc3\x9f";
+        SuHudTextStyle style = {24, (float)scale, 0, UINT32_MAX};
+        SuHudTextMetrics metrics = su_hud_font_measure(&font, style, text);
+        SuHudVertex vertices[54];
+        SuHud hud;
+        SuHudBatch batch;
+        CHECK(metrics.line_count == 2 && metrics.descender < 0);
+        su_hud_begin(&hud, vertices, 54, W, H);
+        batch = su_hud_font_draw(&hud, &font, texture, 8, 8, style, text);
+        CHECK(batch.vertex_count == 54);
+        if (batch.vertex_count != 54 || !render_hud_frame(&hud, &batch, 1, NULL, 0, g_img)) {
+            continue;
+        }
+        for (uint32_t glyph = 0; glyph < 9; ++glyph) {
+            const SuHudVertex *v = vertices + glyph * 6u;
+            float top = glyph < 5u ? (8.0f + metrics.ascender) * (float)scale : v[0].pos[1];
+            uint32_t lit = 0;
+            for (uint32_t previous = 0; previous < glyph; ++previous) {
+                const SuHudVertex *other = vertices + previous * 6u;
+                CHECK(v[0].uv[0] != other[0].uv[0] || v[0].uv[1] != other[0].uv[1]);
+            }
+            for (uint32_t y = 0; y < H; ++y) {
+                if ((float)y + 0.5f < top || (float)y + 0.5f >= v[2].pos[1]) {
+                    continue;
+                }
+                for (uint32_t x = 0; x < W; ++x) {
+                    if ((float)x + 0.5f >= v[0].pos[0] && (float)x + 0.5f < v[2].pos[0] &&
+                        px(g_img, x, y)[0] > 115u) {
+                        ++lit;
+                    }
+                }
+            }
+            CHECK(lit > 0);
+        }
+    }
+    CHECK(su_render_release(g_r, texture) == SU_OK);
+    su_asset_pak_close(pack);
+}
+
 static void test_batch_boundaries(void) {
     static const uint8_t red[4] = {255, 0, 0, 255};
     SuRenderHandle tex = make_tex_ex(SU_TEX_RGBA8_SRGB, 1, 1, 1, red, 1);
@@ -581,6 +684,7 @@ static const char *type_name(uint32_t t) {
 
 int main(int argc, char **argv) {
     int validation = 1;
+    const char *font_pack = NULL, *font_name = NULL;
     SuRenderDeviceInfo devs[8];
     SuRenderDeviceInfo used;
     uint32_t ndev = 0;
@@ -594,6 +698,13 @@ int main(int argc, char **argv) {
     for (i = 1; i < (uint32_t)argc; i++) {
         if (strcmp(argv[i], "--no-validation") == 0) {
             validation = 0;
+        } else if (strcmp(argv[i], "--font-pack") == 0) {
+            if (i + 2u >= (uint32_t)argc) {
+                fprintf(stderr, "--font-pack requires PATH and RESOURCE_NAME\n");
+                return 1;
+            }
+            font_pack = argv[++i];
+            font_name = argv[++i];
         }
     }
     msg[0] = '\0';
@@ -629,6 +740,10 @@ int main(int argc, char **argv) {
     test_mixed_and_order();
     test_skips_and_compat();
     test_batch_boundaries();
+    test_font_atlas();
+    if (font_pack != NULL) {
+        test_cooked_font(font_pack, font_name);
+    }
 
     CHECK(su_render_stats(g_r, &st) == SU_OK);
     if (validation) {
