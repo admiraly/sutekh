@@ -987,7 +987,7 @@ uint32_t su_sched_run_ticks_opt(SuWorld *w, SuSchedule *s, uint64_t ticks, SuSch
     for (k = 0; k < s->count; k++) {
         /* A host operator that appends events needs the entity tick too (issue 172): its records join the tick's
          * event buffers and are committed to the log with the IR systems' events. */
-        if (s->sys[k].mod->uses_entity_ops || s->sys[k].host_event_cap != 0u) {
+        if (s->sys[k].mod->uses_entity_ops || s->sys[k].host_event_cap != 0u || s->sys[k].host_spawn_cap != 0u) {
             has_entity_ops = 1;
         }
     }
@@ -1061,7 +1061,7 @@ uint32_t su_sched_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *
     /* A system with entity operations, or a host operator that appends events, runs through the table-aware entity
      * tick (issue 140): one chunk cache, entity view and command/event queue per table, one log for the world. */
     for (i = 0; i < s->count; i++) {
-        if (s->sys[i].mod->uses_entity_ops || s->sys[i].host_event_cap != 0u) {
+        if (s->sys[i].mod->uses_entity_ops || s->sys[i].host_event_cap != 0u || s->sys[i].host_spawn_cap != 0u) {
             if (s->ent == NULL) {
                 return SU_E_INVALID_ARGUMENT;
             }

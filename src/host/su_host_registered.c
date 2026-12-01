@@ -73,6 +73,12 @@ typedef struct RegInst {
     uint32_t ev_cap;
     uint32_t ev_n;
     uint32_t ev_refused;          /* SU_OK, or the code of an emission the operator did not see returned */
+    SuQueuedSpawn *spawns;
+    SuWorldSpawnValue *spawn_values;
+    uint32_t spawn_n;
+    uint32_t spawn_refused;
+    uint32_t spawn_chunk;
+    uint32_t spawn_has_target;
     char reason[128];             /* SuHostOperatorRun.reason, "" at every call */
     char why[256];                /* reason of the last failed run, "" otherwise */
 } RegInst;
@@ -90,14 +96,17 @@ _Static_assert(SU_HOST_OPERATOR_DESC_V3_SIZE == (sizeof(void *) == 8u ? 144u : 1
 /* Version 4 appends two u32 and a pointer (issue 140, the target set). */
 _Static_assert(SU_HOST_OPERATOR_DESC_V4_SIZE == (sizeof(void *) == 8u ? 160u : 120u),
                "SU_HOST_OPERATOR_DESC_V4_SIZE moved");
-_Static_assert(sizeof(SuHostOperatorDesc) == SU_HOST_OPERATOR_DESC_V4_SIZE, "descriptor has trailing padding");
+_Static_assert(SU_HOST_OPERATOR_DESC_V5_SIZE == SU_HOST_OPERATOR_DESC_V4_SIZE + 8u, "spawn descriptor layout");
+_Static_assert(sizeof(SuHostOperatorDesc) == SU_HOST_OPERATOR_DESC_V5_SIZE, "descriptor has trailing padding");
 /* SuHostOperatorRun through `state` (the layout an operator built against the 2026-10-26 header reads). */
 _Static_assert(SU_HOST_OPERATOR_RUN_STATE_SIZE == (sizeof(void *) == 8u ? 120u : 84u),
                "SU_HOST_OPERATOR_RUN_STATE_SIZE moved: the run struct's released fields may not change");
 _Static_assert(SU_HOST_OPERATOR_RUN_EVENTS_SIZE == (sizeof(void *) == 8u ? 136u : 92u),
                "SU_HOST_OPERATOR_RUN_EVENTS_SIZE moved");
 /* The 2026-10-27 layout with the world handle space and target sets (issue 140). */
-_Static_assert(sizeof(SuHostOperatorRun) == SU_HOST_OPERATOR_RUN_TARGETS_SIZE, "run struct has trailing padding");
+_Static_assert(offsetof(SuHostOperatorRun, emit_spawn) == SU_HOST_OPERATOR_RUN_TARGETS_SIZE,
+               "spawn run fields must follow the released target fields");
+_Static_assert(sizeof(SuHostOperatorRun) == SU_HOST_OPERATOR_RUN_SPAWNS_SIZE, "run struct has trailing padding");
 _Static_assert(offsetof(SuHostOperatorDesc, constants_hash) == (sizeof(void *) == 8u ? 48u : 32u),
                "v1 descriptor layout changed");
 
@@ -240,6 +249,8 @@ static void reg_destroy(void *p) {
     free(ri->gen);
     free(ri->scratch);
     free(ri->ev);
+    free(ri->spawn_values);
+    free(ri->spawns);
     free(ri);
 }
 
@@ -300,6 +311,17 @@ static uint32_t reg_create(const HostOperator *op, uint64_t rows, void **inst) {
             return SU_E_RESOURCE_LIMIT;
         }
         ri->ev_cap = r->pub.max_events_per_tick;
+    }
+    if (r->pub.max_spawns_per_tick != 0u) {
+        size_t nvalues = (size_t)r->pub.max_spawns_per_tick * r->pub.max_spawn_values;
+        ri->spawns = calloc(r->pub.max_spawns_per_tick, sizeof *ri->spawns);
+        if (nvalues != 0u) {
+            ri->spawn_values = calloc(nvalues, sizeof *ri->spawn_values);
+        }
+        if (ri->spawns == NULL || (nvalues != 0u && ri->spawn_values == NULL)) {
+            reg_destroy(ri);
+            return SU_E_RESOURCE_LIMIT;
+        }
     }
     if (r->pub.scratch_size != NULL) {
         size_t bytes = 0;
@@ -383,6 +405,57 @@ void su_host_operator_event_config(const HostOperator *op, uint32_t *cap, SuHost
     }
 }
 
+static uint32_t reg_emit_spawn(void *ctx, uint32_t target, const SuHostValue *values, uint32_t count,
+                               uint32_t external_id) {
+    RegInst *ri = ctx;
+    const SuHostOperatorDesc *desc = &ri->reg->pub;
+    SuQueuedSpawn *spawn;
+    SuWorldSpawnValue *dst = NULL;
+    uint32_t i;
+
+    if (ri->spawn_refused != SU_OK) {
+        return ri->spawn_refused;
+    }
+    if (target > SU_HOST_SPAWN_TARGET_TABLE ||
+        (target == SU_HOST_SPAWN_TARGET_TABLE && !ri->spawn_has_target) ||
+        (count != 0u && values == NULL)) {
+        ri->spawn_refused = SU_E_INVALID_ARGUMENT;
+        return ri->spawn_refused;
+    }
+    if (ri->spawn_n == desc->max_spawns_per_tick || count > desc->max_spawn_values) {
+        ri->spawn_refused = SU_E_RESOURCE_LIMIT;
+        return ri->spawn_refused;
+    }
+    if (count != 0u) {
+        dst = ri->spawn_values + (size_t)ri->spawn_n * desc->max_spawn_values;
+        for (i = 0u; i < count; i++) {
+            dst[i].field_id = values[i].field_id;
+            dst[i].value = values[i].value;
+        }
+    }
+    spawn = &ri->spawns[ri->spawn_n];
+    spawn->values = dst;
+    spawn->count = count;
+    spawn->external_id = external_id;
+    spawn->target = target;
+    spawn->chunk = ri->spawn_chunk;
+    spawn->emit = ri->spawn_n++;
+    return SU_OK;
+}
+
+static const SuQueuedSpawn *reg_spawns(void *inst, uint32_t *count) {
+    const RegInst *ri = inst;
+    *count = ri->spawn_n;
+    return ri->spawns;
+}
+
+void su_host_operator_spawn_config(const HostOperator *op, SuSysEntry *entry) {
+    if (op->reg != NULL && op->reg->pub.max_spawns_per_tick != 0u) {
+        entry->host_spawn_cap = op->reg->pub.max_spawns_per_tick;
+        entry->host_spawn_drain = reg_spawns;
+    }
+}
+
 /* The schedule's host-entry call (schedule.c run_host): in holds the declared readable lanes (working columns),
  * out the declared writable lanes (staging; read-write lanes already hold their working values), both under the
  * descriptor's IDs; t (issue 140) holds the target set of a cross-table operator, or NULL. Allocates nothing. */
@@ -454,6 +527,12 @@ static uint32_t reg_run_impl(const SuWorld *w, const SuInvocation *in, SuOutputs
     run.row_end = own;
     run.chunk_index = 0u;
     run.chunk_count = 1u;
+    ri->spawn_n = 0u;
+    ri->spawn_refused = SU_OK;
+    ri->spawn_chunk = run.chunk_index;
+    ri->spawn_has_target = (uint32_t)(t != NULL);
+    run.emit_spawn = ri->spawns != NULL ? reg_emit_spawn : NULL;
+    run.spawn_ctx = ri->spawns != NULL ? ri : NULL;
     run.tick = su_world_tick(w);
     run.alive = ri->alive;
     run.generation = ri->gen;
@@ -496,6 +575,12 @@ static uint32_t reg_run_impl(const SuWorld *w, const SuInvocation *in, SuOutputs
     st = r->pub.run(&run, r->pub.user);
     if (ri->state != NULL) {
         su_hstate_end_run(ri->state); /* changes stay in the working state: su_host_step commits or drops them */
+    }
+    if (ri->spawn_refused != SU_OK) {
+        snprintf(ri->why, sizeof ri->why, "spawn emission refused: %s (declared caps %u spawns, %u values each)",
+                 su_host_status_name(ri->spawn_refused), (unsigned)r->pub.max_spawns_per_tick,
+                 (unsigned)r->pub.max_spawn_values);
+        return ri->spawn_refused;
     }
     if (st != SU_OK) {
         ri->reason[sizeof ri->reason - 1u] = '\0';
@@ -567,6 +652,17 @@ static void reg_identity(const void *inst, uint8_t semantic[32]) {
         su_sha256_update(&c, (const uint8_t *)"sutekh.host.events.v1", sizeof "sutekh.host.events.v1");
         su_sha256_update(&c, semantic, 32u);
         su_sha256_update(&c, b, 4u);
+        su_sha256_final(&c, semantic);
+    }
+    if (ri->reg->pub.max_spawns_per_tick != 0u) {
+        for (i = 0u; i < 4u; i++) {
+            b[i] = (uint8_t)(ri->reg->pub.max_spawns_per_tick >> (8u * i));
+            b[4u + i] = (uint8_t)(ri->reg->pub.max_spawn_values >> (8u * i));
+        }
+        su_sha256_init(&c);
+        su_sha256_update(&c, (const uint8_t *)"sutekh.host.spawns.v1", sizeof "sutekh.host.spawns.v1");
+        su_sha256_update(&c, semantic, 32u);
+        su_sha256_update(&c, b, 8u);
         su_sha256_final(&c, semantic);
     }
     if (ri->state != NULL) {
@@ -778,12 +874,18 @@ uint32_t su_host_register_operator(const SuHostOperatorDesc *caller, SuHostError
         return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX, "descriptor is NULL or struct_size is below %u",
                        (unsigned)SU_HOST_OPERATOR_DESC_V1_SIZE);
     }
-    memset(&local, 0, sizeof local);
-    memcpy(&local, caller, caller->struct_size < sizeof local ? caller->struct_size : sizeof local);
-    for (k = sizeof local; k < caller->struct_size; k++) {
-        if (((const unsigned char *)caller)[k] != 0u) {
-            return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX,
-                           "descriptor byte %u is a field this library does not know and is not zero", (unsigned)k);
+    {
+        /* A zero extension to an older descriptor remains valid even if it ends mid-extension. */
+        size_t known = caller->struct_size < SU_HOST_OPERATOR_DESC_V5_SIZE ?
+                           SU_HOST_OPERATOR_DESC_V4_SIZE : sizeof local;
+        memset(&local, 0, sizeof local);
+        memcpy(&local, caller, caller->struct_size < known ? caller->struct_size : known);
+        for (k = known; k < caller->struct_size; k++) {
+            if (((const unsigned char *)caller)[k] != 0u) {
+                return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX,
+                               "descriptor byte %u is a field this library does not know in this layout and is not zero",
+                               (unsigned)k);
+            }
         }
     }
     local.struct_size = (uint32_t)sizeof local;
@@ -817,6 +919,11 @@ uint32_t su_host_register_operator(const SuHostOperatorDesc *caller, SuHostError
     if (desc->max_events_per_tick > SU_CMDQ_MAX_TICK_CAP) {
         return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX,
                        "max_events_per_tick must be 0 (no events) or 1..%u", (unsigned)SU_CMDQ_MAX_TICK_CAP);
+    }
+    if (desc->max_spawns_per_tick > SU_CMDQ_MAX_TICK_CAP || desc->max_spawn_values > SU_LIMIT_FIELDS ||
+        (desc->max_spawns_per_tick == 0u && desc->max_spawn_values != 0u) ||
+        (uint64_t)desc->max_spawns_per_tick * desc->max_spawn_values > SU_CMDQ_MAX_ENTRIES) {
+        return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX, "invalid spawn queue or value capacity");
     }
     if (desc->release_data != NULL && desc->parse_data == NULL) {
         return reg_err(err, SU_E_INVALID_ARGUMENT, UINT32_MAX, "release_data without parse_data");

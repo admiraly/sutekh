@@ -2243,6 +2243,219 @@ static void test_refusals(void) {
     }
 }
 
+/* ---------- registered spawns at the structural boundary (issue 160) ---------- */
+
+static int g_spawn_overflow;
+static uint32_t g_spawn_refusal;
+
+static uint32_t spawn_run(const SuHostOperatorRun *r, void *user) {
+    const uint32_t own = SU_HOST_SPAWN_OWN_TABLE;
+    const uint32_t target = r->target_table == SU_HOST_TABLE_NONE ? own : SU_HOST_SPAWN_TARGET_TABLE;
+    const uint32_t offset = user != NULL ? *(const uint32_t *)user : 0u;
+    SuHostValue value = {1u, 41u + offset};
+    uint32_t st;
+    if (r->struct_size < SU_HOST_OPERATOR_RUN_SPAWNS_SIZE || r->emit_spawn == NULL ||
+        r->chunk_index != 0u || r->chunk_count != 1u) {
+        return SU_E_INTERNAL;
+    }
+    st = r->emit_spawn(r->spawn_ctx, own, &value, 1u, 101u);
+    if (st != SU_OK) {
+        return st;
+    }
+    value.value = 50u + offset;
+    st = r->emit_spawn(r->spawn_ctx, target, &value, 1u, 102u);
+    if (st != SU_OK) {
+        return st;
+    }
+    if (g_spawn_overflow) {
+        g_spawn_refusal = r->emit_spawn(r->spawn_ctx, own, NULL, 0u, 103u);
+    }
+    return SU_OK; /* The third append's refusal must still fail the step. */
+}
+
+static uint32_t counted_spawn_step(SuHostWorld *w, uint64_t *done, SuHostError *e) {
+    uint32_t st;
+#ifdef SU_TEST_WRAP_ALLOC
+    g_allocs = 0u;
+    g_count_alloc = 1;
+#endif
+    st = su_host_step(w, 1u, done, e);
+#ifdef SU_TEST_WRAP_ALLOC
+    g_count_alloc = 0;
+    check(g_allocs == 0u, "spawn-enabled step allocates nothing (%lu allocations)", g_allocs);
+#endif
+    return st;
+}
+
+/* Two systems competing for the same rows allocate in schedule order, then append order. */
+static void test_operator_spawn_order(void) {
+    static const SuHostOperatorField fields[] = {{1u, SU_TYPE_U32, SU_ACCESS_READ, 0u, "mark"}};
+    static uint32_t offset = 100u;
+    SuHostOperatorDesc op;
+    SuHostWorldDesc d = {0};
+    SuHostCapsule caps[2] = {{0}};
+    SuHostSchema schema;
+    SuHostSchemaField lanes[2];
+    SuHostWorld *w = NULL;
+    SuHostError e;
+    Buf records[2];
+    uint32_t got[4];
+    uint64_t done;
+    const char *first = NULL;
+    uint32_t base;
+    uint32_t i;
+
+    reach_desc(&op);
+    op.fields = fields;
+    op.target_field_count = 0u;
+    op.target_fields = NULL;
+    op.max_spawns_per_tick = 2u;
+    op.max_spawn_values = 1u;
+    op.operator_name = "spawn_order_ops_v1";
+    op.run = spawn_run;
+    for (i = 0u; i < 2u; i++) {
+        op.system_id = i == 0u ? "game.spawn_z" : "game.spawn_a";
+        op.user = i == 0u ? &offset : NULL;
+        check(su_host_register_operator(&op, &e) == SU_OK, "register %s: %s", op.system_id, e.message);
+        records[i] = host_record(op.system_id, op.schema_id, op.operator_name, op.operator_version,
+                                 op.constants_hash, op.fields, op.field_count, "simulate", "u32_mod_v1");
+        caps[i].capsule_json = (const uint8_t *)records[i].p;
+        caps[i].capsule_len = records[i].n;
+    }
+    fill_schema(&schema, lanes, k_pool_schema, 2u, "demo.pool");
+    d.struct_size = (uint32_t)sizeof d;
+    d.capsule_count = 2u;
+    d.capsules = caps;
+    d.tick_rate_hz = 120u;
+    d.max_entities = 4u;
+    d.schema = &schema;
+    check(su_host_world_create(&d, &w, &e) == SU_OK, "single-table spawn order world: %s", e.message);
+    if (w != NULL) {
+        check(su_host_system_info(w, 0u, &first, NULL) == SU_OK && first != NULL, "read first scheduled operator");
+        base = first != NULL && strcmp(first, "game.spawn_z") == 0 ? offset : 0u;
+        check(counted_spawn_step(w, &done, &e) == SU_OK && done == 1u, "both operators spawn: %s", e.message);
+        check(su_host_read_in(w, 0u, 1u, 0u, 4u, got) == SU_OK &&
+                  got[0] == 41u + base && got[1] == 50u + base &&
+                  got[2] == 41u + offset - base && got[3] == 50u + offset - base,
+              "shared slots follow schedule order, then each operator's emit order");
+    }
+    su_host_world_destroy(w);
+    free(records[0].p);
+    free(records[1].p);
+}
+
+static void test_operator_spawn(void) {
+    SuHostOperatorDesc d;
+    SuHostWorld *w = NULL;
+    SuHostError e;
+    OpWorld o;
+    Bytes ac = slurp("tests/fixtures/entities/despawn_move.capsule.json");
+    Bytes al = slurp("tests/fixtures/entities/despawn_move.lir.json");
+    SuHostEvent ev[4];
+    uint8_t before[32], after[32], again[32];
+    uint8_t *snap = NULL;
+    size_t size = 0;
+    uint64_t done = 0u, own = 0u, old = 0u, reused = 0u;
+    uint32_t n = 0u, v = 0u;
+    uint32_t i;
+
+    reach_desc(&d);
+    d.system_id = "game.spawn";
+    d.operator_name = "spawn_ops_v1";
+    d.run = spawn_run;
+    d.max_spawns_per_tick = 2u;
+    d.max_spawn_values = 1u;
+    check(su_host_register_operator(&d, &e) == SU_OK, "register spawn operator: %s", e.message);
+    w = op_world(&o, &d, &ac, &al, 3u, 2u, (uint32_t)sizeof(SuHostWorldDesc), 0u, &e);
+    check(w != NULL, "spawn world: %s", e.message);
+    if (w == NULL) {
+        goto cleanup;
+    }
+
+    check(su_host_entity_at(w, 0u, &old) == SU_OK, "actor to be despawned starts alive");
+    check(su_host_snapshot_size(w, &size) == SU_OK, "pre-spawn snapshot size");
+    snap = malloc(size);
+    check(snap != NULL && su_host_snapshot_write(w, snap, size, &size) == SU_OK, "pre-spawn snapshot");
+    if (snap == NULL) {
+        goto cleanup;
+    }
+    check(su_host_digest(w, before) == SU_OK, "pre-spawn digest");
+    g_spawn_overflow = 1;
+    for (i = 0u; i < 2u; i++) {
+        g_spawn_refusal = SU_OK;
+        check(counted_spawn_step(w, &done, &e) == SU_E_RESOURCE_LIMIT && done == 0u &&
+                  e.index == 1u && e.tick == 0u && strstr(e.message, "spawn emission refused") != NULL,
+              "queue overflow returns a structured system and tick refusal: %s", e.message);
+        check(g_spawn_refusal == SU_E_RESOURCE_LIMIT && su_host_digest(w, again) == SU_OK &&
+                  memcmp(before, again, sizeof before) == 0,
+              "overflow discarded earlier queued spawns, IR despawn and events");
+    }
+    g_spawn_overflow = 0;
+    check(counted_spawn_step(w, &done, &e) == SU_OK && done == 1u, "commit two spawns: %s", e.message);
+    check(su_host_entity_at(w, 0u, &reused) == SU_OK && reused == old + (UINT64_C(1) << 32),
+          "same-tick IR despawn frees the lowest slot and advances its generation");
+    check(su_host_despawn(w, old, &e) == SU_E_STALE_HANDLE, "old handle no longer names the new entity");
+    check(su_host_entity_at_in(w, 1u, 0u, &own) == SU_OK && own == (UINT64_C(1) << 32) + 3u,
+          "own-table spawn has a world slot and generation");
+    check(su_host_read_in(w, 1u, 1u, 0u, 1u, &v) == SU_OK && v == 41u, "first spawn copied its value");
+    check(su_host_read_in(w, 0u, 1u, 0u, 1u, &v) == SU_OK && v == 50u, "bound target got its own value");
+    check(su_host_read_in(w, 0u, 2u, 0u, 1u, &v) == SU_OK && v == 0u, "reused row gets omitted field default");
+    check(su_host_events_for_tick(w, 1u, ev, 4u, &n, NULL, NULL) == SU_OK && n == 4u &&
+              ev[2].kind == SU_HOST_EVENT_SPAWNED && ev[2].system_index == 1u &&
+              ev[2].seq == 0u && ev[2].slot == 3u && ev[2].a == 3u && ev[2].b == 1u &&
+              ev[3].kind == SU_HOST_EVENT_SPAWNED && ev[3].system_index == 1u &&
+              ev[3].seq == 1u && ev[3].slot == 0u && ev[3].a == 0u && ev[3].b == 2u,
+          "spawn records follow schedule and emit order and carry the new handles");
+    check(su_host_digest(w, after) == SU_OK, "post-spawn digest");
+    check(su_host_snapshot_restore_inplace(w, snap, size, &e) == SU_OK, "roll back spawns in place: %s", e.message);
+    check(su_host_entity_at(w, 0u, &reused) == SU_OK && reused == old &&
+              su_host_entity_at_in(w, 1u, 0u, &own) == SU_E_STALE_HANDLE, "rollback restores previous handle map");
+    check(counted_spawn_step(w, &done, &e) == SU_OK && su_host_digest(w, again) == SU_OK &&
+              memcmp(after, again, sizeof after) == 0, "in-place rollback repeats spawn state and log");
+    check(su_host_snapshot_restore(w, snap, size, &e) == SU_OK, "restore spawns into replacement roots: %s", e.message);
+    check(counted_spawn_step(w, &done, &e) == SU_OK && su_host_digest(w, again) == SU_OK &&
+              memcmp(after, again, sizeof after) == 0, "replacement restore repeats spawn state and log");
+    check(counted_spawn_step(w, &done, &e) == SU_OK && done == 1u, "full target is a command refusal: %s", e.message);
+    check(su_host_events_for_tick(w, 2u, ev, 4u, &n, NULL, NULL) == SU_OK && n == 2u &&
+              ev[0].kind == SU_HOST_EVENT_SPAWNED && ev[0].slot == 4u &&
+              ev[1].kind == SU_HOST_EVENT_REJECTED && ev[1].a == SU_HOST_STRUCT_SPAWN &&
+              ev[1].b == SU_E_RESOURCE_LIMIT, "full table refusal is recorded in canonical order");
+    su_host_world_destroy(w);
+    w = NULL;
+
+    for (i = 0u; i < 2u; i++) {
+        o.desc.max_struct_per_tick = i == 0u ? 2u : 4u;
+        o.desc.max_events_per_tick = i == 0u ? 4u : 3u;
+        check(su_host_world_create(&o.desc, &w, &e) == SU_OK, "spawn world with small shared caps: %s", e.message);
+        if (w != NULL) {
+            check(su_host_digest(w, before) == SU_OK && counted_spawn_step(w, &done, &e) == SU_E_RESOURCE_LIMIT &&
+                      done == 0u && su_host_digest(w, again) == SU_OK && memcmp(before, again, sizeof before) == 0,
+                  "spawn and IR records share the world's %s budget", i == 0u ? "structural" : "event");
+            su_host_world_destroy(w);
+            w = NULL;
+        }
+    }
+
+    /* Table 0 has no system, but the boundary must still publish its spawn and advance its tick. */
+    o.desc.capsule_count = 1u;
+    o.desc.capsules = &o.caps[1];
+    o.desc.capsule_table = &o.tables[1];
+    o.desc.capsule_target_table = &o.targets[1];
+    o.td[0].max_entities = 4u;
+    check(su_host_world_create(&o.desc, &w, &e) == SU_OK, "spawn-only schedule with idle target: %s", e.message);
+    if (w != NULL) {
+        check(counted_spawn_step(w, &done, &e) == SU_OK && su_host_tick(w) == 1u &&
+                  su_host_entity_at(w, 3u, &reused) == SU_OK && su_host_entity_at_in(w, 1u, 0u, &own) == SU_OK,
+              "both tables publish even with no IR or other system in the target table");
+    }
+cleanup:
+    su_host_world_destroy(w);
+    free(snap);
+    free(o.record.p);
+    free(ac.data);
+    free(al.data);
+}
+
 /* ---------- no allocation in a tick (entity tick, two tables, and a failing system) ---------- */
 
 static void test_no_allocation_in_tick(void) {
@@ -2304,6 +2517,8 @@ int main(void) {
     test_descriptor_sizes();
     test_refusals();
     test_no_allocation_in_tick();
+    test_operator_spawn();
+    test_operator_spawn_order();
     printf("test_host_tables_entities: %u checks, %u failures\n", g_checks, g_failures);
     return g_failures == 0u ? 0 : 1;
 }

@@ -771,7 +771,8 @@ static uint32_t apply_routed(const SuStructCmd *cmds, uint64_t n, const SuCmdTab
  * slot, so a record names its row across tables; a SU_EVENT_DESPAWNED record's a already holds the world slot
  * (the emitter's expected handle). */
 static uint32_t commit_core(SuCmdQ *q, const SuCmdCallbacks *cb, const SuCmdTables *t, uint64_t tick,
-                            SuEventLog *log, const SuEvent *host_ev, uint64_t host_n, SuCommitReport *rep) {
+                            SuEventLog *log, const SuEvent *host_ev, uint64_t host_n, SuCommitReport *rep,
+                            uint64_t spawn_n, SuCmdSpawnApply spawn, void *spawn_ctx) {
     SuCmdView v;
     uint32_t st;
     uint64_t base;
@@ -791,7 +792,7 @@ static uint32_t commit_core(SuCmdQ *q, const SuCmdCallbacks *cb, const SuCmdTabl
     }
     /* Every command yields one record that counts toward the per-tick event cap. Checked before
      * any callback runs. */
-    if (v.n_events + v.n_cmds + host_n > q->per_tick_e) {
+    if (v.n_events + v.n_cmds + host_n > q->per_tick_e || v.n_cmds + spawn_n > q->per_tick_s) {
         return SU_E_RESOURCE_LIMIT;
     }
     if (t != NULL) {
@@ -836,6 +837,9 @@ static uint32_t commit_core(SuCmdQ *q, const SuCmdCallbacks *cb, const SuCmdTabl
         }
         if (take_host) {
             q->fin[k] = host_ev[h++];
+            if (spawn != NULL && q->fin[k].kind == SU_EVENT_SPAWNED) {
+                spawn(spawn_ctx, &q->fin[k]);
+            }
         } else if (take_sys) {
             q->fin[k] = v.events[i++];
             if (t != NULL) {
@@ -881,7 +885,7 @@ static uint32_t commit_core(SuCmdQ *q, const SuCmdCallbacks *cb, const SuCmdTabl
 
 uint32_t su_cmdq_commit_with_events(SuCmdQ *q, const SuCmdCallbacks *cb, uint64_t tick, SuEventLog *log,
                                     const SuEvent *host_ev, uint64_t host_n, SuCommitReport *rep) {
-    return commit_core(q, cb, NULL, tick, log, host_ev, host_n, rep);
+    return commit_core(q, cb, NULL, tick, log, host_ev, host_n, rep, 0u, NULL, NULL);
 }
 
 uint32_t su_cmdq_commit_tables(SuCmdQ *q, const SuCmdTables *t, uint64_t tick, SuEventLog *log,
@@ -889,7 +893,16 @@ uint32_t su_cmdq_commit_tables(SuCmdQ *q, const SuCmdTables *t, uint64_t tick, S
     if (t == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
-    return commit_core(q, NULL, t, tick, log, host_ev, host_n, rep);
+    return commit_core(q, NULL, t, tick, log, host_ev, host_n, rep, 0u, NULL, NULL);
+}
+
+uint32_t su_cmdq_commit_tables_spawns(SuCmdQ *q, const SuCmdTables *t, uint64_t tick, SuEventLog *log,
+                                     const SuEvent *host_ev, uint64_t host_n, uint64_t spawn_n,
+                                     SuCmdSpawnApply spawn, void *ctx) {
+    if (t == NULL || spawn == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    return commit_core(q, NULL, t, tick, log, host_ev, host_n, NULL, spawn_n, spawn, ctx);
 }
 
 /* ---- event log ---------------------------------------------------------- */

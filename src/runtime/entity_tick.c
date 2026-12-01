@@ -83,12 +83,20 @@ typedef struct EntCache {
     SuJobPool *pool;
     EntSys *es;
     uint32_t *status;
-    /* Host operator events of the tick (issue 172): one buffer of the sum of the host entries' declared per-tick
-     * caps, filled in schedule order, and the count so far. Not world state: reset every tick. */
+    /* Host operator events and spawn markers in schedule order, reset each tick. */
     SuEvent *hev;
     uint64_t hev_cap;
     uint64_t hev_n;
 } EntCache;
+
+typedef struct EntSpawns {
+    const SuQueuedSpawn *queues[SU_SCHED_MAX_SYSTEMS];
+    SuWorld *const *worlds;
+    const SuSchedule *sched;
+    const uint64_t *base;
+    uint64_t count;
+    uint32_t target_mask;
+} EntSpawns;
 
 struct SuEntRt {
     uint64_t max_struct_tick;
@@ -566,7 +574,7 @@ static uint32_t cache_host_events(EntCache *c, uint32_t sys, const SuHostOpEvent
         return SU_OK;
     }
     if (c->hev == NULL || (uint64_t)ev->count > c->hev_cap - c->hev_n) {
-        return SU_E_INTERNAL;
+        return SU_E_RESOURCE_LIMIT;
     }
     for (k = 0u; k < ev->count; k++) {
         c->hev[c->hev_n + k] = ev->events[k];
@@ -576,15 +584,68 @@ static uint32_t cache_host_events(EntCache *c, uint32_t sys, const SuHostOpEvent
     return SU_OK;
 }
 
+/* Queue markers after this system's ordinary events. The ordered queue supplies the payloads at commit.
+ * Serial operators have one chunk. A chunked producer must drain in (chunk, emit) order. */
+static uint32_t cache_host_spawns(EntCache *c, EntSpawns *spawns, uint32_t sys) {
+    const SuSysEntry *e = &spawns->sched->sys[sys];
+    const SuQueuedSpawn *queue;
+    uint32_t count;
+    uint32_t i;
+
+    queue = e->host_spawn_drain(e->host_inst, &count);
+    if (count > c->hev_cap - c->hev_n) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    spawns->queues[sys] = queue;
+    for (i = 0u; i < count; i++) {
+        SuEvent *ev = &c->hev[c->hev_n++];
+        if (i != 0u && (queue[i].chunk < queue[i - 1u].chunk ||
+                        (queue[i].chunk == queue[i - 1u].chunk && queue[i].emit <= queue[i - 1u].emit))) {
+            return SU_E_INTERNAL;
+        }
+        memset(ev, 0, sizeof *ev);
+        ev->kind = SU_EVENT_SPAWNED;
+        ev->system_index = sys;
+        ev->slot = i; /* queue index until the boundary resolves the spawn */
+        ev->seq = queue[i].emit;
+        if (queue[i].target != 0u) {
+            if (e->target_table >= spawns->sched->tick_nw) {
+                return SU_E_INTERNAL;
+            }
+            spawns->target_mask |= UINT32_C(1) << e->target_table;
+        }
+    }
+    spawns->count += count;
+    return SU_OK;
+}
+
+static void apply_spawn(void *ctx, SuEvent *ev) {
+    const EntSpawns *spawns = ctx;
+    const SuSysEntry *e = &spawns->sched->sys[ev->system_index];
+    const SuQueuedSpawn *spawn = &spawns->queues[ev->system_index][ev->slot];
+    uint32_t table = spawn->target != 0u ? e->target_table : e->table;
+    SuEntity h;
+    uint32_t st = su_world_spawn_working(spawns->worlds[table], spawn->values, spawn->count, spawn->external_id, &h);
+    if (st == SU_OK) {
+        ev->slot = (uint32_t)spawns->base[table] + SU_ENTITY_SLOT(h);
+        ev->a = ev->slot;
+        ev->b = SU_ENTITY_GEN(h);
+    } else {
+        ev->kind = SU_EVENT_REJECTED;
+        ev->slot = (uint32_t)spawns->base[table]; /* no entity was assigned, so identify the destination table */
+        ev->a = SU_STRUCT_SPAWN;
+        ev->b = st;
+    }
+}
+
 /* Merge, apply to each table's working entity table, log, zero the despawned columns. The caller publishes. */
 static uint32_t boundary(SuWorld *const *ws, uint32_t nw, const int *begun, const SuSchedule *s, SuCmdQ *q,
-                         SuEventLog *log, const EntCache *c, uint64_t tick) {
+                         SuEventLog *log, const EntCache *c, EntSpawns *spawns, uint64_t tick) {
     SuCmdCallbacks cb[SU_SCHED_MAX_TABLES];
     EntDespawn ctx[SU_SCHED_MAX_TABLES];
     uint32_t sys_table[SU_SCHED_MAX_SYSTEMS];
     uint64_t base[SU_SCHED_MAX_TABLES];
     SuCmdTables t;
-    SuCommitReport rep;
     uint32_t st;
     uint32_t i;
 
@@ -609,8 +670,11 @@ static uint32_t boundary(SuWorld *const *ws, uint32_t nw, const int *begun, cons
     t.sys_table = sys_table;
     t.base = base;
     t.table_count = nw;
-    memset(&rep, 0, sizeof rep);
-    st = su_cmdq_commit_tables(q, &t, tick, log, c->hev, c->hev_n, &rep);
+    if (spawns->count != 0u) {
+        st = su_cmdq_commit_tables_spawns(q, &t, tick, log, c->hev, c->hev_n, spawns->count, apply_spawn, spawns);
+    } else {
+        st = su_cmdq_commit_tables(q, &t, tick, log, c->hev, c->hev_n, NULL);
+    }
     if (st != SU_OK) {
         return st;
     }
@@ -697,7 +761,7 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
         base[i] = base[i - 1u] + rows[i - 1u];
     }
     chunks = max_chunks(rows, nw);
-    if (ticks == 0u && !prepare_only) {
+    if (s->count == 0u || (ticks == 0u && !prepare_only)) {
         return SU_OK;
     }
     sys_row_caps(s, ps, pe);
@@ -733,11 +797,16 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
             }
         }
         if (st == SU_OK) {
-            /* One buffer for every host entry's declared events (issue 172); at most SU_SCHED_MAX_SYSTEMS entries
-             * of at most SU_CMDQ_MAX_TICK_CAP each, so the sum cannot wrap. */
+            /* Events and spawn results share the world event budget. */
             uint64_t cap = 0u;
+            uint64_t spawn_cap = 0u;
             for (i = 0; i < s->count; i++) {
                 cap += s->sys[i].host_event_cap;
+                spawn_cap += s->sys[i].host_spawn_cap;
+            }
+            cap += spawn_cap;
+            if (spawn_cap != 0u && cap > rt->max_events_tick) {
+                cap = rt->max_events_tick;
             }
             if (cap > 0u) {
                 c->hev = calloc((size_t)cap, sizeof *c->hev);
@@ -783,8 +852,8 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
         }
         c->valid = 1;
     }
-    if (prepare_only) {
-        return SU_OK;
+    if (prepare_only || ticks == 0u) {
+        return SU_OK; /* prepare the cache without opening a tick */
     }
     q = c->q;
     pool = c->pool;
@@ -811,6 +880,7 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
         uint32_t first = UINT32_MAX;
         uint32_t tick_low;
         uint64_t next_tick;
+        EntSpawns spawns = {.worlds = ws, .sched = s, .base = c->base};
         for (i = 0; i < nw; i++) {
             if (has[i]) {
                 first = i;
@@ -865,6 +935,12 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
             } else {
                 st = su_sched_run_system(ws[table], s, i, opt);
             }
+            if (st == SU_OK && s->sys[i].host_spawn_cap != 0u) {
+                st = cache_host_spawns(c, &spawns, i);
+                if (st == SU_OK && spawns.count > rt->max_struct_tick) {
+                    st = SU_E_RESOURCE_LIMIT;
+                }
+            }
             if (st == SU_OK) {
                 /* Dead rows are canonically zero after every system's commit (contract B1), per table. */
                 st = su_world_zero_dead(ws[table]);
@@ -880,7 +956,18 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
             *failed_index = i < s->count ? i : UINT32_MAX;
             goto fail;
         }
-        st = boundary(ws, nw, begun, s, q, rt->log, c, next_tick);
+        /* An idle table needs a working root only when a spawn actually targets it. */
+        for (j = 0; j < nw; j++) {
+            if (!begun[j] && ((spawns.target_mask >> j) & 1u) != 0u) {
+                st = su_world_begin_tick(ws[j]);
+                if (st != SU_OK) {
+                    *failed_index = UINT32_MAX;
+                    goto fail;
+                }
+                begun[j] = 1;
+            }
+        }
+        st = boundary(ws, nw, begun, s, q, rt->log, c, &spawns, next_tick);
         if (st != SU_OK) {
             *failed_index = UINT32_MAX;
             goto fail;
@@ -895,9 +982,9 @@ static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
                 begun[j] = 0;
             }
         }
-        /* A table with no scheduled system was not begun or published; it keeps the world's one tick. */
+        /* Tables with neither a system nor a spawn keep the world's one tick. */
         for (j = 0; j < nw; j++) {
-            if (!has[j]) {
+            if (!has[j] && ((spawns.target_mask >> j) & 1u) == 0u) {
                 (void)su_world_set_tick(ws[j], next_tick);
             }
         }
