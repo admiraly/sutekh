@@ -63,4 +63,7 @@ uint32_t su_ent_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
                                  SuSchedFault fault, void *fault_ctx, const SuSchedTickOpts *opt, uint64_t *done,
                                  uint32_t *failed_index);
 
+/* Prepare the default single-worker cache without executing any systems. */
+uint32_t su_ent_prepare_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s, SuEntRt *rt);
+
 #endif

@@ -8,6 +8,16 @@
 #endif
 
 #include "sutekh/net.h"
+/* host.h has unrelated ABI padding. Keep -Wpadded enabled for the networking types. */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wpadded"
+#endif
+#include "sutekh/host.h"
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
+#include "ir/su_sha256.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -28,6 +38,16 @@
 
 #define SU_NET_POLL_MAX_PACKETS 256u
 #define SU_NET_DEFAULT_RETRANSMIT_POLLS 2u
+#define SNAP_CHUNK_BYTES 1024u
+#define SNAP_HEADER_BYTES 88u
+#define SNAP_ACK_BYTES 48u
+#define SNAP_WINDOW 16u
+#define SNAP_DEFAULT_TIMEOUT 600u
+#define HOST_SNAPSHOT_TICK_OFFSET 44u
+#define HOST_SNAPSHOT_PREFIX_BYTES (HOST_SNAPSHOT_TICK_OFFSET + 8u)
+
+_Static_assert(SNAP_HEADER_BYTES + SNAP_CHUNK_BYTES <= SU_NET_MAX_PACKET_BYTES, "snapshot packet capacity");
+_Static_assert(SNAP_WINDOW < 32u, "snapshot ACK mask width");
 
 /* ---- little-endian wire encoding ---- */
 
@@ -115,6 +135,7 @@ struct SuNetUdpSocket {
     int fd;
 #endif
     uint8_t family;
+    uint8_t reserved[3];
 };
 
 static uint32_t addr_to_sockaddr(const SuNetAddr *addr, struct sockaddr_storage *ss, socklen_t *ss_len) {
@@ -429,12 +450,14 @@ typedef struct SuNetInputSlot {
     uint8_t valid;
     uint8_t popped;
     uint8_t data[SU_NET_MAX_INPUT_BYTES];
+    uint8_t reserved[4];
 } SuNetInputSlot;
 
 typedef struct SuNetChecksumSlot {
     uint64_t tick;
     uint64_t digest;
     uint8_t valid;
+    uint8_t reserved[7];
 } SuNetChecksumSlot;
 
 typedef struct SuNetPeerState {
@@ -446,21 +469,45 @@ typedef struct SuNetPeerState {
     uint8_t ack_dirty;
     uint32_t polls_since_hello;
     uint32_t polls_since_tx;
+    uint32_t reserved;
     uint64_t local_ack_tick;
     uint64_t remote_ack_tick;
     uint64_t highest_rx_tick;
     uint64_t next_pop_tick;
     uint64_t last_bye_tick;
+    uint64_t tx_floor;
     SuNetInputSlot rx_ring[SU_NET_INPUT_RING_CAP];
     SuNetChecksumSlot checksum_ring[SU_NET_CHECKSUM_RING_CAP];
 } SuNetPeerState;
 
+typedef struct SuNetSnapshot {
+    SuHostWorld *world; /* retained only until receiver apply or failure */
+    uint64_t ticket;
+    uint64_t baseline;
+    uint32_t peer;
+    uint32_t state;
+    uint32_t result;
+    uint32_t size;
+    uint32_t count;
+    uint32_t first; /* first missing chunk */
+    uint32_t mask;  /* selective receipt relative to first */
+    uint32_t idle_polls;
+    uint32_t retry_polls;
+    uint32_t receiving;
+    uint8_t hash[32];
+} SuNetSnapshot;
+
 struct SuNetSession {
+    SuNetSnapshot snapshot;
+    uint8_t *snapshot_bytes;
     uint32_t local_peer;
     uint32_t peer_count;
     uint32_t tick_rate_hz;
     uint32_t redundancy;
     uint32_t retransmit_polls;
+    uint32_t snapshot_capacity;
+    uint32_t snapshot_timeout;
+    uint32_t reserved;
     uint64_t session_salt;
     uint8_t schema_hash[32];
     uint8_t content_hash[32];
@@ -522,6 +569,9 @@ static uint32_t send_input_to(SuNetSession *s, uint32_t dst_peer) {
                                       ? (newest - SU_NET_INPUT_RING_CAP + 1u)
                                       : 0u;
         uint64_t start = (ps->remote_ack_tick == SU_NET_TICK_NONE) ? 0u : (ps->remote_ack_tick + 1u);
+        if (start < ps->tx_floor) {
+            start = ps->tx_floor;
+        }
         if (start < oldest_in_ring) {
             start = oldest_in_ring;
         }
@@ -747,6 +797,7 @@ static void handle_input_packet(SuNetSession *s, uint32_t src_peer, const uint8_
         off += SU_NET_INPUT_FRAME_HEADER_BYTES + (size_t)f_len;
 
         if (f_tick < ps->next_pop_tick) {
+            ps->ack_dirty = 1u;
             s->stats.duplicate_frames++;
             continue;
         }
@@ -758,6 +809,7 @@ static void handle_input_packet(SuNetSession *s, uint32_t src_peer, const uint8_
         {
             SuNetInputSlot *slot = &ps->rx_ring[f_tick % SU_NET_INPUT_RING_CAP];
             if (slot->valid && slot->tick == f_tick) {
+                ps->ack_dirty = 1u;
                 if (slot->len != f_len || (f_len > 0u && memcmp(slot->data, f_data, f_len) != 0)) {
                     s->stats.conflicting_frames++;
                 } else {
@@ -776,7 +828,8 @@ static void handle_input_packet(SuNetSession *s, uint32_t src_peer, const uint8_
                     ps->highest_rx_tick = f_tick;
                 }
                 for (;;) {
-                    uint64_t next = (ps->local_ack_tick == SU_NET_TICK_NONE) ? 0u : (ps->local_ack_tick + 1u);
+                    uint64_t next = (ps->local_ack_tick == SU_NET_TICK_NONE)
+                        ? ps->next_pop_tick : (ps->local_ack_tick + 1u);
                     const SuNetInputSlot *ns = &ps->rx_ring[next % SU_NET_INPUT_RING_CAP];
                     if (!ns->valid || ns->tick != next) {
                         break;
@@ -827,11 +880,218 @@ static void handle_checksum_packet(SuNetSession *s, uint32_t src_peer, const uin
     }
 }
 
+static int snapshot_pending(const SuNetSnapshot *snap) {
+    return snap->state == SU_NET_SNAPSHOT_ACTIVE || snap->state == SU_NET_SNAPSHOT_READY;
+}
+
+static void snapshot_fail(SuNetSnapshot *snap, uint32_t result) {
+    snap->state = SU_NET_SNAPSHOT_FAILED;
+    snap->result = result;
+    snap->world = NULL;
+}
+
+static uint32_t snapshot_count(uint32_t size) {
+    return (size - 1u) / SNAP_CHUNK_BYTES + 1u;
+}
+
+static uint32_t snapshot_payload(uint32_t size, uint32_t index) {
+    uint32_t remaining = size - index * SNAP_CHUNK_BYTES;
+    return remaining < SNAP_CHUNK_BYTES ? remaining : SNAP_CHUNK_BYTES;
+}
+
+static void snapshot_hash(const void *bytes, size_t size, uint8_t hash[32]) {
+    SuSha256 ctx;
+    su_sha256_init(&ctx);
+    su_sha256_update(&ctx, bytes, size);
+    su_sha256_final(&ctx, hash);
+}
+
+static void snapshot_ack(SuNetSession *s) {
+    const SuNetSnapshot *snap = &s->snapshot;
+    uint8_t *pkt = s->scratch_pkt;
+    write_common_header(pkt, s, SU_NET_MSG_SNAPSHOT_ACK);
+    put_u64(pkt + 24, snap->ticket);
+    put_u32(pkt + 32, snap->first);
+    put_u32(pkt + 36, snap->mask);
+    put_u32(pkt + 40, snap->state);
+    put_u32(pkt + 44, snap->result);
+    (void)transmit_packet(s, snap->peer, SNAP_ACK_BYTES);
+}
+
+static void snapshot_chunk(SuNetSession *s, uint32_t index) {
+    const SuNetSnapshot *snap = &s->snapshot;
+    uint8_t *pkt = s->scratch_pkt;
+    uint32_t payload = snapshot_payload(snap->size, index);
+    write_common_header(pkt, s, SU_NET_MSG_SNAPSHOT_CHUNK);
+    put_u64(pkt + 24, snap->ticket);
+    put_u64(pkt + 32, snap->baseline);
+    put_u32(pkt + 40, snap->size);
+    put_u32(pkt + 44, index);
+    put_u32(pkt + 48, snap->count);
+    put_u32(pkt + 52, 0u);
+    memcpy(pkt + 56, snap->hash, 32u);
+    memcpy(pkt + SNAP_HEADER_BYTES, s->snapshot_bytes + index * SNAP_CHUNK_BYTES, payload);
+    (void)transmit_packet(s, snap->peer, SNAP_HEADER_BYTES + payload);
+}
+
+static void handle_snapshot_chunk(SuNetSession *s, const uint8_t *pkt, size_t len) {
+    SuNetSnapshot *snap = &s->snapshot;
+    uint32_t size, index, count, payload;
+
+    if (len < SNAP_HEADER_BYTES || rd_u32(pkt + 52) != 0u) {
+        s->stats.packets_malformed++;
+        return;
+    }
+    if (!snap->receiving || rd_u64(pkt + 24) != snap->ticket) {
+        s->stats.packets_rejected++;
+        return;
+    }
+    if (snap->state != SU_NET_SNAPSHOT_ACTIVE) {
+        snapshot_ack(s);
+        return;
+    }
+
+    size = rd_u32(pkt + 40);
+    index = rd_u32(pkt + 44);
+    count = rd_u32(pkt + 48);
+    if (size < HOST_SNAPSHOT_PREFIX_BYTES || count != snapshot_count(size) || index >= count) {
+        s->stats.packets_malformed++;
+        return;
+    }
+    payload = snapshot_payload(size, index);
+    if (len != SNAP_HEADER_BYTES + payload ||
+        (snap->count != 0u && (size != snap->size || memcmp(pkt + 56, snap->hash, 32u) != 0))) {
+        s->stats.packets_malformed++;
+        return;
+    }
+    if (rd_u64(pkt + 32) != snap->baseline) {
+        snapshot_fail(snap, SU_E_STALE_REVISION);
+    } else if (size > s->snapshot_capacity) {
+        snapshot_fail(snap, SU_E_RESOURCE_LIMIT);
+    } else if (index >= snap->first && index - snap->first < SNAP_WINDOW) {
+        uint32_t bit = UINT32_C(1) << (index - snap->first);
+        if (snap->count == 0u) {
+            snap->size = size;
+            snap->count = count;
+            memcpy(snap->hash, pkt + 56, 32u);
+        }
+        if ((snap->mask & bit) == 0u) {
+            memcpy(s->snapshot_bytes + index * SNAP_CHUNK_BYTES, pkt + SNAP_HEADER_BYTES, payload);
+            snap->mask |= bit;
+            snap->idle_polls = 0u;
+            while ((snap->mask & 1u) != 0u) {
+                snap->mask >>= 1;
+                snap->first++;
+            }
+            if (snap->first == count) {
+                uint8_t hash[32];
+                snapshot_hash(s->snapshot_bytes, size, hash);
+                if (memcmp(hash, snap->hash, sizeof hash) != 0 ||
+                    memcmp(s->snapshot_bytes, "SUHSNAP", 8u) != 0 ||
+                    rd_u64(s->snapshot_bytes + HOST_SNAPSHOT_TICK_OFFSET) != snap->baseline) {
+                    snapshot_fail(snap, SU_E_PARSE);
+                } else {
+                    snap->state = SU_NET_SNAPSHOT_READY;
+                }
+            }
+        }
+    }
+    snapshot_ack(s);
+}
+
+static void handle_snapshot_ack(SuNetSession *s, const uint8_t *pkt, size_t len) {
+    SuNetSnapshot *snap = &s->snapshot;
+    uint32_t first, mask, state, result;
+    if (len != SNAP_ACK_BYTES) {
+        s->stats.packets_malformed++;
+        return;
+    }
+    if (!snapshot_pending(snap) || rd_u64(pkt + 24) != snap->ticket) {
+        s->stats.packets_rejected++;
+        return;
+    }
+    first = rd_u32(pkt + 32);
+    mask = rd_u32(pkt + 36);
+    state = rd_u32(pkt + 40);
+    result = rd_u32(pkt + 44);
+    if (state == SU_NET_SNAPSHOT_FAILED && result > SU_OK && result < SU_STATUS_COUNT) {
+        snapshot_fail(snap, result);
+        return;
+    }
+    if (snap->receiving) {
+        s->stats.packets_rejected++;
+        return;
+    }
+    if (first < snap->first) {
+        return; /* reordered ACK for an earlier window */
+    }
+    if (first > snap->count || first - snap->first > SNAP_WINDOW ||
+        (mask >> SNAP_WINDOW) != 0u || (mask & 1u) != 0u ||
+        (snap->count - first < SNAP_WINDOW && (mask >> (snap->count - first)) != 0u) ||
+        result != SU_OK ||
+        (first == snap->count ? (state != SU_NET_SNAPSHOT_READY && state != SU_NET_SNAPSHOT_COMPLETE)
+                              : state != SU_NET_SNAPSHOT_ACTIVE)) {
+        s->stats.packets_malformed++;
+        return;
+    }
+    if (state == SU_NET_SNAPSHOT_COMPLETE) {
+        snap->state = state;
+        return;
+    }
+    mask |= snap->mask >> (first - snap->first);
+    if (first != snap->first || mask != snap->mask) {
+        snap->first = first;
+        snap->mask = mask;
+        snap->idle_polls = 0u;
+    }
+}
+
+static void poll_snapshot(SuNetSession *s) {
+    SuNetSnapshot *snap = &s->snapshot;
+    uint32_t i;
+    if (!snapshot_pending(snap)) {
+        return;
+    }
+    if (++snap->idle_polls >= s->snapshot_timeout) {
+        snapshot_fail(snap, SU_E_IO);
+        if (s->peers_state[snap->peer].status == SU_NET_PEER_CONNECTED) {
+            snapshot_ack(s);
+        }
+        return;
+    }
+    if (snap->receiving) {
+        return;
+    }
+    if (s->local_highest_tick != SU_NET_TICK_NONE && s->local_highest_tick >= snap->baseline &&
+        s->local_highest_tick - snap->baseline >= SU_NET_INPUT_RING_CAP) {
+        snapshot_fail(snap, SU_E_RESOURCE_LIMIT);
+        snapshot_ack(s);
+        return;
+    }
+    if (snap->retry_polls != 0u) {
+        snap->retry_polls--;
+        return;
+    }
+    snap->retry_polls = s->retransmit_polls - 1u;
+    if (snap->first == snap->count) {
+        snapshot_chunk(s, snap->count - 1u); /* probe for application result */
+        return;
+    }
+    for (i = 0u; i < SNAP_WINDOW && snap->first + i < snap->count; i++) {
+        if ((snap->mask & (UINT32_C(1) << i)) == 0u) {
+            snapshot_chunk(s, snap->first + i);
+        }
+    }
+}
+
 static void handle_bye_packet(SuNetSession *s, uint32_t src_peer, const uint8_t *pkt, size_t len) {
     SuNetPeerState *ps = &s->peers_state[src_peer];
     if (len != SU_NET_BYE_BYTES) {
         s->stats.packets_malformed++;
         return;
+    }
+    if (snapshot_pending(&s->snapshot) && s->snapshot.peer == src_peer) {
+        snapshot_fail(&s->snapshot, SU_E_IO);
     }
     ps->status = SU_NET_PEER_BYE;
     ps->last_bye_tick = rd_u64(pkt + 24);
@@ -839,7 +1099,17 @@ static void handle_bye_packet(SuNetSession *s, uint32_t src_peer, const uint8_t 
     ps->tx_welcome_needed = 0u;
 }
 
-static void process_packet(SuNetSession *s, const uint8_t *pkt, size_t len) {
+static int same_address(const SuNetAddr *a, const SuNetAddr *b) {
+    if (a->family != b->family) {
+        return 0;
+    }
+    if (a->family == SU_NET_AF_NONE) {
+        return a->peer_tag == b->peer_tag;
+    }
+    return a->port == b->port && memcmp(a->ip, b->ip, a->family == SU_NET_AF_IPV4 ? 4u : 16u) == 0;
+}
+
+static void process_packet(SuNetSession *s, const SuNetAddr *from, const uint8_t *pkt, size_t len) {
     uint16_t ver;
     uint8_t msg_type;
     uint8_t src_peer;
@@ -864,7 +1134,8 @@ static void process_packet(SuNetSession *s, const uint8_t *pkt, size_t len) {
         (uint32_t)src_peer >= s->peer_count ||
         (uint32_t)src_peer == s->local_peer ||
         !s->peers[src_peer].enabled ||
-        salt != s->session_salt) {
+        salt != s->session_salt ||
+        (s->snapshot_capacity != 0u && !same_address(from, &s->peers[src_peer].addr))) {
         s->stats.packets_rejected++;
         return;
     }
@@ -883,6 +1154,17 @@ static void process_packet(SuNetSession *s, const uint8_t *pkt, size_t len) {
     case SU_NET_MSG_BYE:
         handle_bye_packet(s, src_peer, pkt, len);
         break;
+    case SU_NET_MSG_SNAPSHOT_CHUNK:
+    case SU_NET_MSG_SNAPSHOT_ACK:
+        if (s->snapshot.ticket == 0u || src_peer != s->snapshot.peer ||
+            s->peers_state[src_peer].status != SU_NET_PEER_CONNECTED) {
+            s->stats.packets_rejected++;
+        } else if (msg_type == SU_NET_MSG_SNAPSHOT_CHUNK) {
+            handle_snapshot_chunk(s, pkt, len);
+        } else {
+            handle_snapshot_ack(s, pkt, len);
+        }
+        break;
     default:
         s->stats.packets_malformed++;
         break;
@@ -898,7 +1180,8 @@ uint32_t su_net_session_create(const SuNetSessionDesc *desc, SuNetSession **out)
     if (out != NULL) {
         *out = NULL;
     }
-    if (desc == NULL || out == NULL || desc->struct_size != sizeof(SuNetSessionDesc)) {
+    if (desc == NULL || out == NULL ||
+        (desc->struct_size != sizeof(SuNetSessionDesc) && desc->struct_size != SU_NET_SESSION_DESC_V1_SIZE)) {
         return SU_E_INVALID_ARGUMENT;
     }
     if (desc->peer_count == 0u || desc->peer_count > SU_NET_MAX_PEERS ||
@@ -916,6 +1199,21 @@ uint32_t su_net_session_create(const SuNetSessionDesc *desc, SuNetSession **out)
     s = calloc(1u, sizeof *s);
     if (s == NULL) {
         return SU_E_RESOURCE_LIMIT;
+    }
+
+    s->snapshot_timeout = SNAP_DEFAULT_TIMEOUT;
+    if (desc->struct_size == sizeof(SuNetSessionDesc)) {
+        s->snapshot_capacity = desc->snapshot_capacity;
+        if (desc->snapshot_timeout_polls != 0u) {
+            s->snapshot_timeout = desc->snapshot_timeout_polls;
+        }
+        if (s->snapshot_capacity != 0u) {
+            s->snapshot_bytes = malloc(s->snapshot_capacity);
+            if (s->snapshot_bytes == NULL) {
+                free(s);
+                return SU_E_RESOURCE_LIMIT;
+            }
+        }
     }
 
     s->local_peer = desc->local_peer;
@@ -951,7 +1249,10 @@ uint32_t su_net_session_create(const SuNetSessionDesc *desc, SuNetSession **out)
 }
 
 void su_net_session_destroy(SuNetSession *s) {
-    free(s);
+    if (s != NULL) {
+        free(s->snapshot_bytes);
+        free(s);
+    }
 }
 
 uint32_t su_net_send_hello(SuNetSession *s) {
@@ -1024,6 +1325,9 @@ static uint32_t read_remote_input(SuNetSession *s, uint32_t peer_index, uint64_t
     if (s == NULL || out_available == NULL || peer_index >= s->peer_count ||
         peer_index == s->local_peer) {
         return SU_E_INVALID_ARGUMENT;
+    }
+    if (s->snapshot.receiving && s->snapshot.state != SU_NET_SNAPSHOT_COMPLETE) {
+        return SU_OK;
     }
     ps = &s->peers_state[peer_index];
     if (tick < ps->next_pop_tick || tick - ps->next_pop_tick >= (uint64_t)SU_NET_INPUT_RING_CAP) {
@@ -1114,6 +1418,9 @@ uint32_t su_net_send_bye(SuNetSession *s, uint32_t reason) {
     if (s == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
+    if (snapshot_pending(&s->snapshot)) {
+        snapshot_fail(&s->snapshot, SU_E_IO);
+    }
     last_tick = (s->local_highest_tick == SU_NET_TICK_NONE) ? 0u : s->local_highest_tick;
     for (p = 0u; p < s->peer_count; p++) {
         if (p == s->local_peer || !s->peers[p].enabled) {
@@ -1138,7 +1445,7 @@ uint32_t su_net_poll(SuNetSession *s) {
         uint32_t st;
         memset(&from, 0, sizeof from);
         st = s->transport.recv_fn(s->transport.user, &from, s->scratch_pkt, sizeof s->scratch_pkt, &pkt_len);
-        if (st == SU_E_RESOURCE_LIMIT) {
+        if (st == SU_E_RESOURCE_LIMIT || pkt_len > sizeof s->scratch_pkt) {
             s->stats.packets_malformed++;
             continue;
         }
@@ -1150,7 +1457,7 @@ uint32_t su_net_poll(SuNetSession *s) {
         }
         s->stats.packets_recv++;
         s->stats.bytes_recv += (uint64_t)pkt_len;
-        process_packet(s, s->scratch_pkt, pkt_len);
+        process_packet(s, &from, s->scratch_pkt, pkt_len);
     }
 
     for (p = 0u; p < s->peer_count; p++) {
@@ -1184,6 +1491,160 @@ uint32_t su_net_poll(SuNetSession *s) {
         }
     }
 
+    poll_snapshot(s);
+    return SU_OK;
+}
+
+static void snapshot_input_baseline(SuNetPeerState *ps, uint64_t baseline) {
+    memset(ps->rx_ring, 0, sizeof ps->rx_ring);
+    memset(ps->checksum_ring, 0, sizeof ps->checksum_ring);
+    ps->next_pop_tick = baseline;
+    ps->tx_floor = baseline;
+    ps->local_ack_tick = SU_NET_TICK_NONE;
+    ps->remote_ack_tick = SU_NET_TICK_NONE;
+    ps->highest_rx_tick = SU_NET_TICK_NONE;
+    ps->ack_dirty = 0u;
+}
+
+uint32_t su_net_peer_rejoin(SuNetSession *s, uint32_t peer, const SuNetAddr *addr, uint64_t baseline) {
+    SuNetPeerState *ps;
+    if (s == NULL || addr == NULL || peer >= s->peer_count || peer == s->local_peer ||
+        baseline == SU_NET_TICK_NONE) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (snapshot_pending(&s->snapshot)) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    ps = &s->peers_state[peer];
+    memset(ps, 0, sizeof *ps);
+    ps->status = SU_NET_PEER_CONNECTING;
+    ps->last_bye_tick = SU_NET_TICK_NONE;
+    snapshot_input_baseline(ps, baseline);
+    s->peers[peer].addr = *addr;
+    return SU_OK;
+}
+
+static uint32_t snapshot_admit(const SuNetSession *s, uint32_t peer, uint64_t ticket, uint64_t baseline) {
+    if (s == NULL || peer >= s->peer_count || peer == s->local_peer || ticket == 0u ||
+        baseline == SU_NET_TICK_NONE) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (s->snapshot_capacity == 0u || snapshot_pending(&s->snapshot)) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    if (ticket <= s->snapshot.ticket) {
+        return SU_E_STALE_REVISION;
+    }
+    if (s->peers_state[peer].status != SU_NET_PEER_CONNECTED &&
+        s->peers_state[peer].status != SU_NET_PEER_CONNECTING) {
+        return SU_E_IO;
+    }
+    return SU_OK;
+}
+
+static void snapshot_begin(SuNetSnapshot *snap, uint32_t peer, uint64_t ticket, uint64_t baseline) {
+    memset(snap, 0, sizeof *snap);
+    snap->ticket = ticket;
+    snap->baseline = baseline;
+    snap->peer = peer;
+    snap->state = SU_NET_SNAPSHOT_ACTIVE;
+}
+
+uint32_t su_net_snapshot_expect(SuNetSession *s, uint32_t peer, uint64_t ticket, uint64_t baseline, SuHostWorld *world) {
+    uint32_t p;
+    uint32_t st = snapshot_admit(s, peer, ticket, baseline);
+    if (st != SU_OK || world == NULL) {
+        return world == NULL ? SU_E_INVALID_ARGUMENT : st;
+    }
+    if (baseline < su_host_tick(world)) {
+        return SU_E_STALE_REVISION;
+    }
+    st = su_host_snapshot_prepare_catchup(world);
+    if (st != SU_OK) {
+        return st;
+    }
+    snapshot_begin(&s->snapshot, peer, ticket, baseline);
+    s->snapshot.world = world;
+    s->snapshot.receiving = 1u;
+    for (p = 0u; p < s->peer_count; p++) {
+        if (p != s->local_peer) {
+            snapshot_input_baseline(&s->peers_state[p], baseline);
+        }
+    }
+    memset(s->local_checksums, 0, sizeof s->local_checksums);
+    memset(&s->desync, 0, sizeof s->desync);
+    return SU_OK;
+}
+
+uint32_t su_net_snapshot_send(SuNetSession *s, uint32_t peer, uint64_t ticket, uint64_t baseline,
+                              const void *snapshot, size_t size) {
+    const uint8_t *bytes = snapshot;
+    uint32_t st = snapshot_admit(s, peer, ticket, baseline);
+    if (st != SU_OK) {
+        return st;
+    }
+    if (size > s->snapshot_capacity) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    if (bytes == NULL || size < HOST_SNAPSHOT_PREFIX_BYTES || memcmp(bytes, "SUHSNAP", 8u) != 0) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (rd_u64(bytes + HOST_SNAPSHOT_TICK_OFFSET) != baseline) {
+        return SU_E_STALE_REVISION;
+    }
+    if (s->peers_state[peer].status != SU_NET_PEER_CONNECTED) {
+        return SU_E_IO;
+    }
+    snapshot_begin(&s->snapshot, peer, ticket, baseline);
+    s->snapshot.size = (uint32_t)size;
+    s->snapshot.count = snapshot_count(s->snapshot.size);
+    s->peers_state[peer].tx_floor = baseline;
+    s->peers_state[peer].remote_ack_tick = SU_NET_TICK_NONE;
+    memcpy(s->snapshot_bytes, bytes, size);
+    snapshot_hash(s->snapshot_bytes, size, s->snapshot.hash);
+    return SU_OK;
+}
+
+uint32_t su_net_snapshot_apply(SuNetSession *s, SuHostError *err) {
+    SuNetSnapshot *snap;
+    uint32_t st;
+    if (s == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    snap = &s->snapshot;
+    if (snap->state != SU_NET_SNAPSHOT_READY) {
+        return snap->state == SU_NET_SNAPSHOT_FAILED ? snap->result : SU_E_INVALID_ARGUMENT;
+    }
+    st = snap->baseline < su_host_tick(snap->world) ? SU_E_STALE_REVISION :
+         su_host_snapshot_restore_inplace(snap->world, s->snapshot_bytes, snap->size, err);
+    if (st == SU_OK) {
+        su_host_input_clear(snap->world, 0u);
+        snap->world = NULL;
+        snap->state = SU_NET_SNAPSHOT_COMPLETE;
+    } else {
+        snapshot_fail(snap, st);
+    }
+    snapshot_ack(s);
+    return st;
+}
+
+uint32_t su_net_snapshot_status(const SuNetSession *s, uint32_t *state, uint32_t *result) {
+    if (s == NULL || state == NULL || result == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    *state = s->snapshot.state;
+    *result = s->snapshot.result;
+    return SU_OK;
+}
+
+uint32_t su_net_snapshot_cancel(SuNetSession *s) {
+    if (s == NULL || !snapshot_pending(&s->snapshot)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    snapshot_fail(&s->snapshot, SU_E_CANDIDATE_FAILED);
+    if (s->peers_state[s->snapshot.peer].status == SU_NET_PEER_CONNECTED) {
+        snapshot_ack(s);
+    }
     return SU_OK;
 }
 

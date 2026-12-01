@@ -358,6 +358,12 @@ SU_HOST_API uint32_t su_host_events_for_tick(const SuHostWorld *w, uint64_t tick
 
 /* ---- rollback-grade state operations (additive, API version 1) ---- */
 
+/* Reserve in-place restore, tick, and current-tick input scratch during setup. After restoring
+ * and clearing queued input, pushing encoded records for only the current tick and stepping one
+ * tick at a time reuses that storage. Future-tick queuing uses the ordinary allocating path.
+ * Keep the system schedule and execution tier fixed during catch-up. */
+SU_HOST_API uint32_t su_host_snapshot_prepare_catchup(SuHostWorld *w);
+
 /* su_host_snapshot_restore without reallocation: the snapshot is validated completely and then written into
  * the world's existing columns, entity table and event log. It accepts exactly the snapshots
  * su_host_snapshot_restore accepts, with the same codes, leaves the world unchanged on failure, and keeps

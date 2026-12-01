@@ -33,7 +33,7 @@ extern "C" {
 
 #define SU_NET_API
 
-#define SU_NET_API_VERSION 1u
+#define SU_NET_API_VERSION 2u
 #define SU_NET_WIRE_VERSION 1u
 #define SU_NET_MAGIC "SUNET1\0\0"
 #define SU_NET_MAGIC_LEN 8u
@@ -60,6 +60,8 @@ extern "C" {
 #define SU_NET_MSG_INPUT 3u
 #define SU_NET_MSG_CHECKSUM 4u
 #define SU_NET_MSG_BYE 5u
+#define SU_NET_MSG_SNAPSHOT_CHUNK 6u
+#define SU_NET_MSG_SNAPSHOT_ACK 7u
 
 /* Peer lifecycle states. */
 #define SU_NET_PEER_DISCONNECTED 0u
@@ -89,7 +91,9 @@ typedef struct SuNetAddr {
 /* Non-blocking transport callbacks.
  * send_fn: sends one datagram of len bytes to *to. Returns SU_OK, SU_E_RESOURCE_LIMIT (would block), or SU_E_IO.
  * recv_fn: receives at most one datagram into buf[0..cap]. When no datagram is ready, sets *out_len = 0 and
- *          returns SU_OK. On success with a datagram, sets *out_len = bytes_read and fills *from (if non-NULL). */
+ *          returns SU_OK. On success with a datagram, sets *out_len = bytes_read and fills *from (if non-NULL).
+ * Snapshot-enabled sessions match incoming addresses to their peer configuration. A virtual transport
+ * reports SU_NET_AF_NONE and the bound peer_tag for its source. */
 typedef uint32_t (*SuNetSendFn)(void *user, const SuNetAddr *to, const void *data, size_t len);
 typedef uint32_t (*SuNetRecvFn)(void *user, SuNetAddr *from, void *buf, size_t cap, size_t *out_len);
 
@@ -106,7 +110,7 @@ typedef struct SuNetPeerConfig {
 } SuNetPeerConfig;
 
 typedef struct SuNetSessionDesc {
-    uint32_t struct_size;        /* sizeof(SuNetSessionDesc) */
+    uint32_t struct_size;        /* sizeof(SuNetSessionDesc) or SU_NET_SESSION_DESC_V1_SIZE */
     uint32_t local_peer;         /* 0 .. peer_count - 1 */
     uint32_t peer_count;         /* 1 .. SU_NET_MAX_PEERS */
     uint32_t tick_rate_hz;       /* > 0 */
@@ -117,7 +121,11 @@ typedef struct SuNetSessionDesc {
     uint32_t retransmit_polls;   /* polls between unacked retransmits (0 -> default 2) */
     SuNetTransport transport;    /* send_fn, recv_fn, user */
     SuNetPeerConfig peers[SU_NET_MAX_PEERS];
+    uint32_t snapshot_capacity;      /* bytes reserved at create (0 disables snapshots) */
+    uint32_t snapshot_timeout_polls; /* polls without progress (0 -> default 600) */
 } SuNetSessionDesc;
+
+#define SU_NET_SESSION_DESC_V1_SIZE ((uint32_t)(sizeof(SuNetSessionDesc) - 2u * sizeof(uint32_t)))
 
 typedef struct SuNetStats {
     uint64_t packets_sent;
@@ -185,6 +193,36 @@ SU_NET_API uint32_t su_net_send_checksum(SuNetSession *s, uint64_t tick, uint64_
 SU_NET_API uint32_t su_net_check_desync(const SuNetSession *s, SuNetDesyncInfo *out);
 SU_NET_API uint32_t su_net_send_bye(SuNetSession *s, uint32_t reason);
 SU_NET_API uint32_t su_net_poll(SuNetSession *s);
+
+/* One snapshot transfer per session. The lobby coordinates an unused nonzero ticket and baseline.
+ * Tickets increase across transfers. The baseline is the committed host tick and first INPUT tick
+ * after restoring. Arm the receiver before sending and keep catch-up within SU_NET_INPUT_RING_CAP
+ * ticks. Both peers must be connected
+ * before sending. The receiver can arm while connecting and must stop simulating until apply succeeds.
+ * The sender copies the snapshot. The receiver prepares restore scratch during expect, then applies the
+ * verified snapshot explicitly at a quiescent boundary. After apply, consume buffered INPUT normally.
+ * Apply clears queued host input before exposing the retained network frames. The caller owns the
+ * world through the transfer and orders per-peer INPUT application and host steps during catch-up.
+ * All operations except expect allocate nothing. An active transfer may be canceled locally. */
+#define SU_NET_SNAPSHOT_IDLE 0u
+#define SU_NET_SNAPSHOT_ACTIVE 1u
+#define SU_NET_SNAPSHOT_READY 2u
+#define SU_NET_SNAPSHOT_COMPLETE 3u
+#define SU_NET_SNAPSHOT_FAILED 4u  /* result holds the SU_E_* code */
+
+struct SuHostWorld;
+struct SuHostError;
+SU_NET_API uint32_t su_net_snapshot_expect(SuNetSession *s, uint32_t peer, uint64_t ticket,
+                                          uint64_t baseline, struct SuHostWorld *world);
+SU_NET_API uint32_t su_net_snapshot_send(SuNetSession *s, uint32_t peer, uint64_t ticket,
+                                        uint64_t baseline, const void *snapshot, size_t size);
+SU_NET_API uint32_t su_net_snapshot_apply(SuNetSession *s, struct SuHostError *err);
+SU_NET_API uint32_t su_net_snapshot_status(const SuNetSession *s, uint32_t *state, uint32_t *result);
+SU_NET_API uint32_t su_net_snapshot_cancel(SuNetSession *s);
+
+/* Admit a replacement connection to an existing slot. The lobby must discard datagrams from
+ * the old route before resetting the slot. Both directions start INPUT at baseline. */
+SU_NET_API uint32_t su_net_peer_rejoin(SuNetSession *s, uint32_t peer, const SuNetAddr *addr, uint64_t baseline);
 
 /* Inspection helpers (zero-allocation). */
 SU_NET_API uint8_t su_net_is_ready(const SuNetSession *s);

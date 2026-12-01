@@ -637,9 +637,9 @@ static uint64_t max_chunks(const uint64_t *rows, uint32_t nw) {
     return chunks;
 }
 
-uint32_t su_ent_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s, SuEntRt *rt, uint64_t ticks,
+static uint32_t run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s, SuEntRt *rt, uint64_t ticks,
                                  SuSchedFault fault, void *fault_ctx, const SuSchedTickOpts *opt, uint64_t *done,
-                                 uint32_t *failed_index) {
+                                 uint32_t *failed_index, int prepare_only) {
     SuCmdQ *q = NULL;
     SuJobPool *pool = NULL;
     EntSys *es = NULL;
@@ -697,7 +697,7 @@ uint32_t su_ent_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
         base[i] = base[i - 1u] + rows[i - 1u];
     }
     chunks = max_chunks(rows, nw);
-    if (ticks == 0u) {
+    if (ticks == 0u && !prepare_only) {
         return SU_OK;
     }
     sys_row_caps(s, ps, pe);
@@ -782,6 +782,9 @@ uint32_t su_ent_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s,
             c->tier[i] = s->sys[i].vm_tier;
         }
         c->valid = 1;
+    }
+    if (prepare_only) {
+        return SU_OK;
     }
     q = c->q;
     pool = c->pool;
@@ -916,6 +919,18 @@ fail:
     s->tick_nw = 0u;
     free(perm);
     return st;
+}
+
+uint32_t su_ent_run_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s, SuEntRt *rt, uint64_t ticks,
+                                 SuSchedFault fault, void *fault_ctx, const SuSchedTickOpts *opt, uint64_t *done,
+                                 uint32_t *failed_index) {
+    return run_ticks_tables(ws, nw, s, rt, ticks, fault, fault_ctx, opt, done, failed_index, 0);
+}
+
+uint32_t su_ent_prepare_ticks_tables(SuWorld *const *ws, uint32_t nw, SuSchedule *s, SuEntRt *rt) {
+    uint64_t done;
+    uint32_t failed;
+    return run_ticks_tables(ws, nw, s, rt, 0u, NULL, NULL, NULL, &done, &failed, 1);
 }
 
 uint32_t su_ent_run_ticks(SuWorld *w, SuSchedule *s, SuEntRt *rt, uint64_t ticks, SuSchedFault fault,
