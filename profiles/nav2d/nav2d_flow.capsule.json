@@ -1,0 +1,57 @@
+{
+  "capsule_format": "0.1",
+  "system_id": "nav2d.flow",
+  "system_rev": 1,
+  "capabilities": [],
+  "schema": {
+    "id": "nav2d.mover",
+    "version": 1,
+    "layout_generation": 1
+  },
+  "numeric_profile": "u32_mod_v1",
+  "host": {
+    "operator": "nav2d",
+    "operator_version": 1,
+    "constants_hash": "34965894e40364f2310d3b20800322d05348613250ca1a904ba3a442c4dba01b",
+    "fields": [
+      {
+        "id": 1,
+        "name": "nav_x",
+        "type": "u32",
+        "access": "read"
+      },
+      {
+        "id": 2,
+        "name": "nav_y",
+        "type": "u32",
+        "access": "read"
+      },
+      {
+        "id": 3,
+        "name": "nav_direction",
+        "type": "u32",
+        "access": "write"
+      },
+      {
+        "id": 4,
+        "name": "nav_distance",
+        "type": "u32",
+        "access": "write"
+      }
+    ]
+  },
+  "schedule": {
+    "phase": "query",
+    "after": [],
+    "before": [],
+    "parallel": "serial"
+  },
+  "limits": {
+    "max_instructions": 1,
+    "max_rows": 65536,
+    "allocation": "forbidden"
+  },
+  "tests": [
+    "tests/nav2d/test_nav2d.c"
+  ]
+}
