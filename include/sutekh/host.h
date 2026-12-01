@@ -270,8 +270,8 @@ SU_HOST_API uint32_t su_host_input_push_encoded(SuHostWorld *w, const uint8_t *b
  * more than SU_HOST_INPUT_MAX_WRITES with SU_E_RESOURCE_LIMIT) and one column of capacity cells. A record larger
  * than that storage (not reachable through the push functions) fails its tick with SU_E_RESOURCE_LIMIT before
  * anything is written, like a failing tick above. Pushing a record allocates (outside the tick). The first tick
- * after world creation or after su_host_snapshot_restore (a new entity runtime) builds the runtime's tick cache;
- * su_host_snapshot_restore_inplace keeps it. */
+ * after world creation or su_host_snapshot_restore usually builds the runtime's tick cache. Worlds with
+ * registered operator spawns build it at creation and restore. su_host_snapshot_restore_inplace keeps it. */
 SU_HOST_API uint32_t su_host_step(SuHostWorld *w, uint64_t ticks, uint64_t *done, SuHostError *err);
 
 /* ---- reading state (committed root) ---- */
@@ -682,7 +682,25 @@ typedef struct SuHostOperatorRun {
     uint64_t target_base;
     const uint8_t *target_alive;
     const uint32_t *target_generation;
+    /* Issue 160: queue a spawn into the operator's own table or its bound target table. NULL when
+     * max_spawns_per_tick is zero. Valid only during run. Values use world field IDs and are copied
+     * before returning. Omitted fields get their schema defaults. The spawn is visible next tick.
+     * Queue overflow returns SU_E_RESOURCE_LIMIT and aborts the tick even if run ignores the return.
+     * Invalid selector, missing binding, or invalid value span also aborts the tick. At commit, a
+     * full table or invalid field IDs produce SU_HOST_EVENT_REJECTED (a = SU_HOST_STRUCT_SPAWN, b = status).
+     * Success produces SU_HOST_EVENT_SPAWNED with the world slot in slot and a, and generation in b.
+     * Spawns apply after IR despawns, ordered by system, chunk and emit index. Each consumes one
+     * structural command and one event from the world's per-tick budgets. */
+    uint32_t (*emit_spawn)(void *spawn_ctx, uint32_t target, const SuHostValue *values, uint32_t count,
+                           uint32_t external_id);
+    void *spawn_ctx;
 } SuHostOperatorRun;
+
+#define SU_HOST_STRUCT_SPAWN       UINT32_C(2) /* rejected spawn record's a payload */
+#define SU_HOST_SPAWN_OWN_TABLE    UINT32_C(0)
+#define SU_HOST_SPAWN_TARGET_TABLE UINT32_C(1)
+
+#define SU_HOST_OPERATOR_RUN_SPAWNS_SIZE (offsetof(SuHostOperatorRun, spawn_ctx) + sizeof(void *))
 
 /* Size of SuHostOperatorRun through `state` (the 2026-10-26 layout): 120 bytes with 8-byte pointers, 84 with
  * 4-byte pointers. A run function built against that header checks struct_size and reads only the fields it knows;
@@ -743,6 +761,11 @@ typedef struct SuHostOperatorDesc {
     uint32_t target_field_count;
     uint32_t target_reserved;             /* 0 */
     const struct SuHostOperatorField *target_fields;
+    /* Version 5 (issue 160). A nonzero spawn cap is part of world identity. max_spawn_values is the
+     * maximum initial values per spawn (0 allows only defaults, max 1024). The spawn cap is at most
+     * 1048576 and its product with max_spawn_values is at most 4194304. Both zero disables spawning. */
+    uint32_t max_spawns_per_tick;
+    uint32_t max_spawn_values;
 } SuHostOperatorDesc;
 
 /* Size of the first released SuHostOperatorDesc (through user): 120 bytes with 8-byte pointers (LP64, LLP64), 84
@@ -754,6 +777,7 @@ typedef struct SuHostOperatorDesc {
 #define SU_HOST_OPERATOR_DESC_V3_SIZE (offsetof(SuHostOperatorDesc, event_reserved) + sizeof(uint32_t))
 /* Version 4 (through target_fields, issue 140): 160 bytes with 8-byte pointers, 120 with 4-byte pointers. */
 #define SU_HOST_OPERATOR_DESC_V4_SIZE (offsetof(SuHostOperatorDesc, target_fields) + sizeof(void *))
+#define SU_HOST_OPERATOR_DESC_V5_SIZE (offsetof(SuHostOperatorDesc, max_spawn_values) + sizeof(uint32_t))
 
 /* Zeroes *d (padding included) and sets struct_size: use it before filling a descriptor. */
 #define SU_HOST_OPERATOR_DESC_INIT(d) \

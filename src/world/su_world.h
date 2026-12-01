@@ -204,6 +204,9 @@ uint32_t su_world_generation_view(const SuWorld *w, uint32_t base, uint32_t n, u
  *   duplicate field ID.
  * SU_E_SCHEMA_MISMATCH: unknown field ID.
  * SU_E_RESOURCE_LIMIT: no free slot (nothing changes). */
+/* Structural boundary only: applies the same spawn to the open tick's working root. */
+uint32_t su_world_spawn_working(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
+                                uint32_t external_id, SuEntity *out);
 uint32_t su_world_spawn(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
                         uint32_t external_id, SuEntity *out);
 /* Control-plane despawn between ticks. Zeroes the slot's columns in the committed root and retires

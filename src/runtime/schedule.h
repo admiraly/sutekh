@@ -116,6 +116,18 @@ typedef struct SuHostOpEvents {
 /* Returns the records of the instance's last run (see SuHostOpEvents); writes the count. */
 typedef SuEvent *(*SuHostEventDrain)(void *inst, uint32_t *count);
 
+typedef struct SuQueuedSpawn {
+    const SuWorldSpawnValue *values;
+    uint32_t count;
+    uint32_t external_id;
+    uint32_t target;     /* 0: own table, 1: bound target */
+    uint32_t chunk;
+    uint32_t emit;
+} SuQueuedSpawn;
+
+/* The run's queue, in (chunk, emit) order. Current registered runs each have one chunk. */
+typedef const SuQueuedSpawn *(*SuHostSpawnDrain)(void *inst, uint32_t *count);
+
 typedef struct SuSysEntry {
     char system_id[SU_DIAG_SYSTEM_BYTES];
     SuLirModule *mod;        /* owned, heap; for a host entry, the declaration module (no instructions) */
@@ -128,6 +140,8 @@ typedef struct SuSysEntry {
     void *host_inst;         /* owned; host entries only: per-entry operator scratch passed to run instead of the
                               * descriptor's static host_ctx (su_sched_set_host_instance). NULL = d->host_ctx. */
     void (*host_inst_free)(void *inst); /* releases host_inst when the entry is destroyed */
+    uint32_t host_spawn_cap;
+    SuHostSpawnDrain host_spawn_drain;
     uint32_t host_event_cap; /* host entries: the operator's declared per-tick event cap (issue 172), 0 = none */
     SuHostEventDrain host_event_drain; /* host entries with host_event_cap: the events of the last run */
     uint32_t vm_tier;        /* IR entries: SU_VM_TIER_* of every VM context the entry runs on (its own ctx, and the

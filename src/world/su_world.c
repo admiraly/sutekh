@@ -819,20 +819,24 @@ uint32_t su_world_generation_view(const SuWorld *w, uint32_t base, uint32_t n, u
 
 /* ---- control-plane entity mutations ----------------------------------- */
 
-uint32_t su_world_spawn(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
-                        uint32_t external_id, SuEntity *out) {
+static uint32_t spawn(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
+                      uint32_t external_id, SuEntity *out, uint32_t phase) {
     uint32_t k;
     uint32_t m;
     uint32_t slot;
     SuEntity h;
     uint32_t st;
+    SuEnts *ents;
+    uint32_t **cols;
     if (out == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
     *out = SU_ENTITY_INVALID;
-    if (w == NULL || w->phase != SU_WORLD_PHASE_IDLE) {
+    if (w == NULL || w->phase != phase) {
         return SU_E_INVALID_ARGUMENT;
     }
+    ents = phase == SU_WORLD_PHASE_TICK ? w->ents_working : w->ents_committed;
+    cols = phase == SU_WORLD_PHASE_TICK ? w->working : w->committed;
     if (count > 0u && values == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
@@ -850,21 +854,30 @@ uint32_t su_world_spawn(SuWorld *w, const SuWorldSpawnValue *values, uint32_t co
         }
     }
     /* Allocation is the only step that can fail; nothing has changed yet. */
-    st = su_ents_alloc(w->ents_committed, external_id, &h);
+    st = su_ents_alloc(ents, external_id, &h);
     if (st != SU_OK) {
         return st;
     }
     slot = SU_ENTITY_SLOT(h);
-    su_zero_slot(w, w->committed, slot);
     /* Fields the request does not name take their default (M2-01a; 0 for worlds that never migrated). */
     for (k = 0; k < w->field_count; k++) {
-        w->committed[k][slot] = w->fields[k].def;
+        cols[k][slot] = w->fields[k].def;
     }
     for (k = 0; k < count; k++) {
-        w->committed[su_find_id(w, values[k].field_id)][slot] = values[k].value;
+        cols[su_find_id(w, values[k].field_id)][slot] = values[k].value;
     }
     *out = h;
     return SU_OK;
+}
+
+uint32_t su_world_spawn(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
+                        uint32_t external_id, SuEntity *out) {
+    return spawn(w, values, count, external_id, out, SU_WORLD_PHASE_IDLE);
+}
+
+uint32_t su_world_spawn_working(SuWorld *w, const SuWorldSpawnValue *values, uint32_t count,
+                                uint32_t external_id, SuEntity *out) {
+    return spawn(w, values, count, external_id, out, SU_WORLD_PHASE_TICK);
 }
 
 uint32_t su_world_despawn(SuWorld *w, SuEntity handle) {

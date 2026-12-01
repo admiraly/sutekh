@@ -177,6 +177,13 @@ typedef struct SuCmdTables {
 uint32_t su_cmdq_commit_tables(SuCmdQ *q, const SuCmdTables *t, uint64_t tick, SuEventLog *log,
                                const SuEvent *host_ev, uint64_t host_n, SuCommitReport *rep);
 
+/* Host spawn markers share the host event stream. After cap admission and IR despawns, replace each
+ * SU_EVENT_SPAWNED marker with its result, in host stream order, before appending the log. */
+typedef void (*SuCmdSpawnApply)(void *ctx, SuEvent *record);
+uint32_t su_cmdq_commit_tables_spawns(SuCmdQ *q, const SuCmdTables *t, uint64_t tick, SuEventLog *log,
+                                     const SuEvent *host_ev, uint64_t host_n, uint64_t spawn_n,
+                                     SuCmdSpawnApply spawn, void *ctx);
+
 /* ---- bounded event log (ring) ---- */
 
 /* capacity in [1, SU_CMDQ_MAX_LOG_CAPACITY]. base_seq is the event_seq of the first event ever

@@ -863,6 +863,22 @@ _Static_assert(sizeof(SuHostSchema) == SU_HOST_SCHEMA_V1_SIZE, "SuHostSchema has
 
 static uint32_t input_storage_init(SuHostWorld *w); /* inputs, below */
 
+/* Prepare all tick scratch for a spawn-enabled schedule before it can step. */
+static uint32_t prepare_spawn_tick(SuSchedule *sched, SuWorld *const *worlds, uint32_t count, SuEntRt *rt,
+                                   SuHostError *err) {
+    uint32_t i;
+    for (i = 0u; i < sched->count; i++) {
+        if (sched->sys[i].host_spawn_cap != 0u) {
+            uint32_t st = su_ent_prepare_ticks_tables(worlds, count, sched, rt);
+            if (st != SU_OK) {
+                return set_err(err, st, UINT32_MAX, UINT64_MAX, "could not prepare the entity tick for operator spawns");
+            }
+            break;
+        }
+    }
+    return SU_OK;
+}
+
 /* Operator-state budget (host.h, SuHostWorldDesc.state_budget_bytes; issue 153): the exact reservations of the
  * stateful operators, summed in schedule order, before anything of the world's state, columns or operator scratch is
  * allocated. Runs before su_sched_finalize, while schedule entry i is still capsule i. Allocates nothing. */
@@ -1190,6 +1206,7 @@ uint32_t su_host_world_create(const SuHostWorldDesc *desc_in, SuHostWorld **out,
              * log with the IR systems' events and count toward the world's per-tick event cap. */
             uint32_t ev_cap = 0u;
             SuHostEventDrain ev_drain = NULL;
+            su_host_operator_spawn_config(op, &hw->sched.sys[i]);
             su_host_operator_event_config(op, &ev_cap, &ev_drain);
             if (ev_cap != 0u) {
                 st = su_sched_set_host_events(&hw->sched, i, ev_cap, ev_drain);
@@ -1258,6 +1275,16 @@ uint32_t su_host_world_create(const SuHostWorldDesc *desc_in, SuHostWorld **out,
         set_err(err, st, UINT32_MAX, UINT64_MAX, "no input application storage for %llu rows",
                 (unsigned long long)su_world_row_count(hw->w));
         goto fail;
+    }
+    {
+        SuWorld *ws[SU_HOST_MAX_TABLES];
+        for (i = 0u; i < hw->table_count; i++) {
+            ws[i] = hw->tabs[i].w;
+        }
+        st = prepare_spawn_tick(&hw->sched, ws, hw->table_count, hw->sched.ent, err);
+        if (st != SU_OK) {
+            goto fail;
+        }
     }
     compute_identity(hw);
     for (i = 0; i < nfacts; i++) {
@@ -2699,6 +2726,10 @@ uint32_t su_host_snapshot_restore(SuHostWorld *w, const uint8_t *buf, size_t len
         set_err(err, st, UINT32_MAX, UINT64_MAX, "event log does not restore");
         goto fail;
     }
+    st = prepare_spawn_tick(&w->sched, nw, w->table_count, nrt, err);
+    if (st != SU_OK) {
+        goto fail;
+    }
     if (w->opstate_count > 0u) {
         /* Operator state into the states' free sides (the committed states are untouched until the swap). */
         st = opstate_load(w, buf + L.op_off, L.op_len, err);
@@ -2821,6 +2852,7 @@ _Static_assert(SU_HOST_EVENT_SYSTEM_HOST == SU_SYSTEM_INDEX_HOST, "host system i
 _Static_assert(SU_HOST_EVENT_REJECTED == SU_EVENT_REJECTED, "rejected kind");
 _Static_assert(SU_HOST_EVENT_SPAWNED == SU_EVENT_SPAWNED, "spawned kind");
 _Static_assert(SU_HOST_EVENT_DESPAWNED == SU_EVENT_DESPAWNED, "despawned kind");
+_Static_assert(SU_HOST_STRUCT_SPAWN == SU_STRUCT_SPAWN, "rejected spawn payload");
 
 static void copy_event(SuHostEvent *dst, const SuEvent *src) {
     dst->event_seq = src->event_seq;
