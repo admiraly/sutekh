@@ -14,6 +14,9 @@
 
 #include "sutekh/input.h"
 
+_Static_assert(SU_INPUT_RECORD_BYTES == 92u, "canonical input record size changed");
+_Static_assert(sizeof(SuInputRecord) == 80u, "native input record layout changed");
+
 static long g_checks = 0;
 static long g_fail = 0;
 
@@ -219,7 +222,7 @@ static void test_apply(void) {
         CHECK(p0.pointer_inside == 0u && p0.pointer_x == 320 && p0.pointer_y == -12 &&
               (p0.flags & SU_INPUT_FLAG_POINTER_VALID) != 0u && p0.mouse_ns == 620u);
     }
-    CHECK(SU_INPUT_API_VERSION == 3u && SU_INPUT_RECORD_BYTES == 92u);
+    CHECK(SU_INPUT_API_VERSION == 4u);
 }
 
 /* ---- cross-platform identity ---- */

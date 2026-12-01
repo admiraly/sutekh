@@ -47,7 +47,7 @@ extern "C" {
 /* su_input is a static library: its functions are never imported from the host DLL. */
 #define SU_INPUT_API
 
-#define SU_INPUT_API_VERSION 3u              /* 3: absolute pointer position (SU_INPUT_EV_MOUSE_POS) */
+#define SU_INPUT_API_VERSION 4u              /* 4: presentation text and Win32 clipboard API */
 #define SU_INPUT_ONE 65536              /* Q16.16 full deflection */
 #define SU_INPUT_KEY_COUNT 512u         /* scan code set 1, E0-prefixed keys at 0x100 + code */
 #define SU_INPUT_MAX_PADS 4u
@@ -434,6 +434,17 @@ SU_INPUT_API uint32_t su_input_state_apply(SuInputState *live, const SuInputEven
  * pointer_inside, SU_INPUT_FLAG_POINTER_VALID) is kept across samples. */
 SU_INPUT_API void su_input_state_take(SuInputState *live, uint64_t now_ns, SuInputState *out);
 
+/* Presentation text accumulated in delivery order for one UI poll. The bytes field gives
+ * the UTF-8 string length excluding its NUL terminator. On overflow the buffer keeps
+ * the leading complete scalars and sets truncated to 1 for the rest of that poll.
+ * Use native navigation/editing keys separately. This buffer has no mapping or replay role. */
+#define SU_INPUT_TEXT_CAPACITY 256u
+typedef struct SuInputText {
+    uint32_t bytes;
+    uint32_t truncated;
+    char utf8[SU_INPUT_TEXT_CAPACITY];
+} SuInputText;
+
 /* ---- Windows: Raw Input (keyboard, mouse) and XInput (gamepads) ---- */
 #if defined(_WIN32)
 
@@ -448,8 +459,9 @@ typedef struct SuInputWin32 SuInputWin32;
 SU_INPUT_API uint32_t su_input_win32_create(void *hwnd, uint32_t flags, SuInputWin32 **out);
 SU_INPUT_API void su_input_win32_destroy(SuInputWin32 *c);
 /* For the game window's procedure: handles WM_INPUT, WM_MOUSEMOVE, WM_MOUSELEAVE, WM_SETFOCUS, WM_KILLFOCUS
- * and WM_ACTIVATEAPP. Returns 1 when the message was WM_INPUT (the caller then still calls DefWindowProc, as
- * Raw Input requires). */
+ * and WM_ACTIVATEAPP. For an opted-in Unicode HWND, also forward WM_CHAR to collect
+ * committed text. Call TranslateMessage in the host message loop. Returns 1 for WM_INPUT
+ * (the caller still calls DefWindowProc as Raw Input requires). */
 SU_INPUT_API int su_input_win32_message(SuInputWin32 *c, void *hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam);
 /* Processes pending messages of the context's own hidden window (NULL hwnd at create); su_input_win32_sample
  * also does this. */
@@ -460,6 +472,18 @@ SU_INPUT_API void su_input_win32_set_focus(SuInputWin32 *c, int focused);
  * Repeated calls are idempotent; showing or destroying restores exactly this context's ShowCursor decrements,
  * preserving other code's display counter. Call on the same thread as create/destroy and the window procedure. */
 SU_INPUT_API void su_input_win32_set_cursor_visible(SuInputWin32 *c, int visible);
+/* Text input is initially off. Enabling requires a Unicode host HWND. Disabling clears
+ * queued text and any pending surrogate. NULL and message-only contexts are unsupported. */
+SU_INPUT_API uint32_t su_input_win32_set_text_input(SuInputWin32 *c, int on);
+/* Call once after dispatching the frame's window messages. Copies and clears the pending
+ * text. A partial surrogate pair can continue in the next poll. */
+SU_INPUT_API uint32_t su_input_win32_take_text(SuInputWin32 *c, SuInputText *out);
+/* Clipboard operations require a host HWND and must run on its thread. Get returns the
+ * required capacity including NUL (out = NULL, capacity = 0 queries it). An undersized
+ * buffer returns SU_E_RESOURCE_LIMIT with an empty string. Unavailable clipboard or
+ * headless context returns SU_E_UNSUPPORTED_METHOD. Set requires NUL-terminated UTF-8. */
+SU_INPUT_API uint32_t su_input_win32_get_clipboard_text(SuInputWin32 *c, char *out, size_t capacity, size_t *required);
+SU_INPUT_API uint32_t su_input_win32_set_clipboard_text(SuInputWin32 *c, const char *text);
 /* Polls XInput, copies the state with sample_ns = now, then clears the relative quantities and the per-sample
  * flags. Disconnected gamepad slots are polled at most once per second (XInput is slow on empty slots). */
 SU_INPUT_API uint32_t su_input_win32_sample(SuInputWin32 *c, SuInputState *out);

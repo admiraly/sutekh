@@ -18,6 +18,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "platform/su_input_text.h"
 #include "platform/su_platform.h"
 #include "platform/su_window_sdl3_int.h"
 #include "sutekh/window.h"
@@ -53,6 +54,14 @@
     X(bool, SDL_ShowCursor, (void))                                                                          \
     X(bool, SDL_HideCursor, (void))                                                                          \
     X(bool, SDL_SetWindowMouseGrab, (SDL_Window * window, bool grabbed))                                     \
+    X(bool, SDL_StartTextInput, (SDL_Window * window))                                                    \
+    X(bool, SDL_StopTextInput, (SDL_Window * window))                                                     \
+    X(SDL_WindowID, SDL_GetWindowID, (SDL_Window * window))                                               \
+    X(Uint64, SDL_GetTicksNS, (void))                                                                     \
+    X(bool, SDL_ClearError, (void))                                                                       \
+    X(char *, SDL_GetClipboardText, (void))                                                               \
+    X(bool, SDL_SetClipboardText, (const char *text))                                                     \
+    X(void, SDL_free, (void *mem))                                                                        \
     X(bool, SDL_PollEvent, (SDL_Event * event))                                                              \
     X(SDL_Gamepad *, SDL_OpenGamepad, (SDL_JoystickID instance_id))                                          \
     X(void, SDL_CloseGamepad, (SDL_Gamepad * gamepad))
@@ -395,6 +404,9 @@ struct SuWindow {
     int cursor_hidden;
     int confined;
     int close;
+    bool text_input;
+    Uint64 text_start_ns;
+    SDL_WindowID window_id;
     uint32_t last_w, last_h;  /* reported by the previous poll */
     SuSdlTranslate tr;
     SDL_Gamepad *pads[SU_INPUT_MAX_PADS];
@@ -494,6 +506,7 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     if (w->win == NULL) {
         return fail(w, msg, "SDL could not create the window: %s", g_sdl.SDL_GetError());
     }
+    w->window_id = g_sdl.SDL_GetWindowID(w->win);
     drv = g_sdl.SDL_GetCurrentVideoDriver();
     snprintf(w->driver, sizeof w->driver, "%s", drv != NULL ? drv : "");
     props = g_sdl.SDL_GetWindowProperties(w->win);
@@ -562,6 +575,9 @@ void su_window_destroy(SuWindow *w) {
     if (w->cursor_hidden) {
         (void)g_sdl.SDL_ShowCursor();
     }
+    if (w->text_input) {
+        (void)g_sdl.SDL_StopTextInput(w->win);
+    }
     g_sdl.SDL_DestroyWindow(w->win);
     g_sdl.SDL_QuitSubSystem(OUR_SUBSYSTEMS(w));
     restore_hints();
@@ -597,6 +613,12 @@ static void on_pad_slot(SuWindow *w, const SDL_Event *e, uint32_t slot, SuInputE
     }
 }
 
+void su_window_sdl3_collect_text(SuInputText *out, const SDL_Event *e, SDL_WindowID id, Uint64 start_ns) {
+    if (e->type == SDL_EVENT_TEXT_INPUT && e->text.windowID == id && e->text.timestamp >= start_ns) {
+        su_input_text_append(out, e->text.text);
+    }
+}
+
 uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
     SDL_Event e;
     SDL_WindowFlags f;
@@ -609,6 +631,9 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
     if (w == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
     while (g_sdl.SDL_PollEvent(&e)) {
         SuInputEvent ev[SU_SDL_MAX_EVENTS_PER_SDL_EVENT];
         uint32_t slot;
@@ -617,6 +642,12 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
         n++;
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             w->close = 1;
+            continue;
+        }
+        if (e.type == SDL_EVENT_TEXT_INPUT) {
+            if (w->text_input && out != NULL) {
+                su_window_sdl3_collect_text(&out->text, &e, w->window_id, w->text_start_ns);
+            }
             continue;
         }
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
@@ -649,7 +680,6 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
         ch = 0u;
     }
     if (out != NULL) {
-        memset(out, 0, sizeof *out);
         out->close_requested = w->close ? 1u : 0u;
         out->resized = cw != w->last_w || ch != w->last_h;
         out->width = cw;
@@ -721,6 +751,57 @@ uint32_t su_window_set_mouse_confine(SuWindow *w, int confined) {
     }
     w->confined = confined != 0;
     return SU_OK;
+}
+
+uint32_t su_window_set_text_input(SuWindow *w, int on) {
+    bool enabled = on != 0;
+    Uint64 start_ns;
+    if (w == NULL) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    if (w->text_input == enabled) {
+        return SU_OK;
+    }
+    /* Ignore queued text from a previous activation. */
+    start_ns = g_sdl.SDL_GetTicksNS();
+    if (!(enabled ? g_sdl.SDL_StartTextInput(w->win) : g_sdl.SDL_StopTextInput(w->win))) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    w->text_input = enabled;
+    w->text_start_ns = start_ns;
+    return SU_OK;
+}
+
+uint32_t su_window_get_clipboard_text(SuWindow *w, char *out, size_t capacity, size_t *required) {
+    char *text;
+    uint32_t status = SU_E_UNSUPPORTED_METHOD;
+    if (required == NULL || (out == NULL) != (capacity == 0u)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    *required = 0u;
+    if (out != NULL) {
+        out[0] = '\0';
+    }
+    if (w == NULL) {
+        return status;
+    }
+    (void)g_sdl.SDL_ClearError();
+    text = g_sdl.SDL_GetClipboardText();
+    if (text != NULL && (text[0] != '\0' || g_sdl.SDL_GetError()[0] == '\0')) {
+        status = su_input_clipboard_copy(text, out, capacity, required);
+    }
+    g_sdl.SDL_free(text);
+    return status;
+}
+
+uint32_t su_window_set_clipboard_text(SuWindow *w, const char *text) {
+    if (w == NULL) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    if (text == NULL || !su_utf8_valid(text)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    return g_sdl.SDL_SetClipboardText(text) ? SU_OK : SU_E_UNSUPPORTED_METHOD;
 }
 
 void su_window_set_title(SuWindow *w, const char *title) {

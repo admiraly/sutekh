@@ -35,4 +35,7 @@ typedef struct SuSdlTranslate {
 uint32_t su_window_sdl3_translate(SuSdlTranslate *t, const SDL_Event *e, uint64_t now_ns, SuInputEvent *out,
                                   uint32_t *slot);
 
+/* Append committed text from the active window and text-entry session. */
+void su_window_sdl3_collect_text(SuInputText *out, const SDL_Event *e, SDL_WindowID id, Uint64 start_ns);
+
 #endif

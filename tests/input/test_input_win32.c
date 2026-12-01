@@ -3,7 +3,8 @@
  * desktop) mouse motion, focus loss, sampling and the once-per-second polling of empty gamepad slots. Real devices
  * are exercised only by the manual examples/input/input_probe tool.
  *
- * Usage: test_input_win32 */
+ * Usage: test_input_win32 [--clipboard]
+ * The optional clipboard test replaces the clipboard. Run it on an isolated desktop. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
 #ifndef WIN32_LEAN_AND_MEAN
@@ -136,7 +137,80 @@ static void test_client_pointer(void) {
     DestroyWindow(hwnd);
 }
 
-int main(void) {
+static void text_char(SuInputWin32 *c, HWND hwnd, uintptr_t unit, intptr_t repeat) {
+    CHECK(su_input_win32_message(c, hwnd, WM_CHAR, unit, repeat) == 0);
+}
+
+static void test_clipboard(SuInputWin32 *c) {
+    const char value[] = "Sutekh \xc3\xa9 \xf0\x9f\x98\x80";
+    char out[sizeof value];
+    size_t required = 0u;
+    CHECK(su_input_win32_set_clipboard_text(c, value) == SU_OK);
+    CHECK(su_input_win32_set_clipboard_text(c, "\xed\xa0\x80") == SU_E_INVALID_ARGUMENT);
+    CHECK(su_input_win32_get_clipboard_text(c, NULL, 0u, &required) == SU_OK && required == sizeof value);
+    CHECK(su_input_win32_get_clipboard_text(c, out, 1u, &required) == SU_E_RESOURCE_LIMIT &&
+          out[0] == '\0' && required == sizeof value);
+    CHECK(su_input_win32_get_clipboard_text(c, out, sizeof out, &required) == SU_OK && strcmp(out, value) == 0);
+    CHECK(su_input_win32_set_clipboard_text(c, "") == SU_OK);
+    CHECK(su_input_win32_get_clipboard_text(c, out, sizeof out, &required) == SU_OK &&
+          out[0] == '\0' && required == 1u);
+}
+
+static void test_text(int clipboard) {
+    HWND hwnd = CreateWindowExW(0, L"Static", L"", WS_OVERLAPPED, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
+    SuInputWin32 *c = NULL;
+    SuInputText text;
+    CHECK(hwnd != NULL);
+    if (hwnd == NULL) {
+        return;
+    }
+    CHECK(su_input_win32_create(hwnd, 0, &c) == SU_OK);
+    if (c == NULL) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    text_char(c, hwnd, 'x', 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 0u);
+    CHECK(su_input_win32_set_text_input(c, 1) == SU_OK);
+    text_char(c, hwnd, 'A', 2);
+    text_char(c, hwnd, 0x00e9u, 1);
+    text_char(c, hwnd, 0x732bu, 1);
+    text_char(c, hwnd, 0xd83du, 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 7u);
+    CHECK(strcmp(text.utf8, "AA\xc3\xa9\xe7\x8c\xab") == 0);
+    text_char(c, hwnd, 0xde00u, 1);
+    text_char(c, hwnd, 0xdc00u, 1);
+    text_char(c, hwnd, 0x110000u, 1);
+    text_char(c, hwnd, '\b', 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 4u);
+    CHECK(strcmp(text.utf8, "\xf0\x9f\x98\x80") == 0);
+
+    text_char(c, hwnd, 0xd83du, 1);
+    su_input_win32_set_focus(c, 0);
+    text_char(c, hwnd, 0xde00u, 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 0u);
+
+    text_char(c, hwnd, 'a', 254);
+    text_char(c, hwnd, 0x00e9u, 1);
+    text_char(c, hwnd, 'z', 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 254u && text.truncated == 1u);
+    CHECK(text.utf8[253] == 'a' && text.utf8[254] == '\0');
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 0u && text.truncated == 0u);
+
+    text_char(c, hwnd, 'x', 1);
+    text_char(c, hwnd, 0xd83du, 1);
+    CHECK(su_input_win32_set_text_input(c, 0) == SU_OK);
+    CHECK(su_input_win32_set_text_input(c, 1) == SU_OK);
+    text_char(c, hwnd, 0xde00u, 1);
+    CHECK(su_input_win32_take_text(c, &text) == SU_OK && text.bytes == 0u);
+    if (clipboard) {
+        test_clipboard(c);
+    }
+    su_input_win32_destroy(c);
+    DestroyWindow(hwnd);
+}
+
+int main(int argc, char **argv) {
     SuInputWin32 *c = NULL;
     SuInputState s;
     RAWINPUT ri;
@@ -237,8 +311,19 @@ int main(void) {
     CHECK(su_input_win32_sample(c, &s) == SU_OK && s.pads[0].connected == 0u && s.pads[0].buttons == 0u);
     CHECK(su_input_win32_sample(c, &s) == SU_OK && g_calls[0] == 4);
     su_input_win32_set_xinput(c, NULL);
+    {
+        SuInputText text;
+        char buf[] = "stale";
+        size_t required = 42u;
+        CHECK(su_input_win32_set_text_input(c, 1) == SU_E_UNSUPPORTED_METHOD);
+        CHECK(su_input_win32_take_text(c, &text) == SU_E_UNSUPPORTED_METHOD && text.bytes == 0u);
+        CHECK(su_input_win32_set_clipboard_text(c, "hello") == SU_E_UNSUPPORTED_METHOD);
+        CHECK(su_input_win32_get_clipboard_text(c, buf, sizeof buf, &required) == SU_E_UNSUPPORTED_METHOD);
+        CHECK(buf[0] == '\0' && required == 0u);
+    }
     su_input_win32_destroy(c);
     su_input_win32_destroy(NULL);
+    test_text(argc == 2 && strcmp(argv[1], "--clipboard") == 0);
     printf("test_input_win32: %ld checks, %ld failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
