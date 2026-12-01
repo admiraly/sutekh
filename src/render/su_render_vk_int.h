@@ -24,6 +24,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -369,9 +370,14 @@ typedef struct DrawInstance {
     float r1[4];
     float r2[4];
     float tint[4];
-    float extra[4];           /* x: emissive multiplier */
+    float emission[4];        /* scalar intensity in x, RGB tint in yzw */
     uint32_t light_mask[4];
+    float paint[4];           /* RGB colour and one-based layer index (0 = disabled) */
 } DrawInstance;
+
+_Static_assert(sizeof(DrawInstance) == 112u, "DrawInstance vertex stride");
+_Static_assert(offsetof(DrawInstance, emission) == 64u, "DrawInstance emission offset");
+_Static_assert(offsetof(DrawInstance, paint) == 96u, "DrawInstance paint offset");
 
 typedef struct FrameUbo {
     float view_proj[16];

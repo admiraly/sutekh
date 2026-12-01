@@ -1175,8 +1175,9 @@ static int make_pipe(SuRenderer *r, const PipeSpec *s, VkPipeline *out) {
         attr(at, &na, 7, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32);
         attr(at, &na, 8, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 48);
         if (s->vin == VIN_PBR) {
-            attr(at, &na, 9, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 64);
+            attr(at, &na, 9, 1, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(DrawInstance, emission));
             attr(at, &na, 10, 1, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(DrawInstance, light_mask));
+            attr(at, &na, 11, 1, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(DrawInstance, paint));
         }
         break;
     case VIN_SHADOW:

@@ -2127,6 +2127,118 @@ static void test_overlay(void) {
     g_obj_count = 1;
 }
 
+static void test_instance_material(void) {
+    uint8_t mask[8 * 4], glow[8 * 4];
+    static const float colors[2][3] = {{0.8f, 0.0f, 0.0f}, {0.0f, 0.8f, 0.0f}};
+    static uint8_t authored[W * H * 4];
+    Scene scene;
+    Pm paint;
+    SuRenderMaterialDesc pbr;
+    SuRenderObject objects[2];
+    SuRenderStats stats;
+    SuRenderHandle mat = 0, shared, glow_tex;
+    uint32_t i;
+
+    scene_init(&scene);
+    scene.sun_intensity = 1.0f;
+    pm_init(&paint, 0.25f);
+    fill_rgba(mask, 4, 0, 0, 255, 0);
+    fill_rgba(mask + 16, 4, 0, 0, 0, 0);
+    paint.d.textures[SU_PAINT_SLOT_MASK] = mk_tex(SU_TEX_RGBA8_UNORM, 8, 1, mask);
+    paint.d.paint.layer_count = 3;
+    layer_set(&paint, 2, 0.15f, 0.15f, 0.15f, 1.0f, 0.0f, 1.0f, 0);
+    CHECK(su_render_paint_material_create(g_r, &paint.d, &mat) == SU_OK);
+    shared = quad_model(mat);
+    memset(objects, 0, sizeof objects);
+    for (i = 0; i < 2u; i++) {
+        objects[i].pos = su_wpos(i == 0u ? -1.0 : 1.0, 0, -3);
+        objects[i].rot.w = 1.0f;
+        objects[i].scale = 0.6f;
+        objects[i].tint[0] = objects[i].tint[1] = objects[i].tint[2] = objects[i].tint[3] = 1.0f;
+        objects[i].emissive = 1.0f;
+        objects[i].model = shared;
+    }
+    g_obj = objects;
+    g_obj_count = 2;
+    CHECK(render(&scene, 0, g_ref));
+
+    for (i = 0; i < 2u; i++) {
+        memcpy(objects[i].paint_color, colors[i], sizeof colors[i]);
+        memcpy(paint.d.paint.layer[2].color, colors[i], sizeof colors[i]);
+        CHECK(su_render_paint_material_create(g_r, &paint.d, &mat) == SU_OK);
+        objects[i].model = quad_model(mat);
+    }
+    CHECK(render(&scene, 0, authored));
+    for (i = 0; i < 2u; i++) {
+        objects[i].model = shared;
+    }
+    CHECK(render(&scene, 0, g_img));
+    CHECK(memcmp(g_img, g_ref, sizeof g_img) == 0); /* disabled override uses the authored layer */
+    objects[0].paint_layer = objects[1].paint_layer = 3;
+    CHECK(render(&scene, 0, g_img));
+    CHECK(su_render_stats(g_r, &stats) == SU_OK);
+    CHECK(stats.draws == 3u && stats.draw_instances == 2u); /* model, distortion resolve, tonemapping */
+    CHECK(memcmp(g_img, authored, sizeof g_img) == 0);
+    CHECK(px(g_img, 32, 128)[0] > px(g_img, 32, 128)[1] + 50);
+    CHECK(px(g_img, 180, 128)[1] > px(g_img, 180, 128)[0] + 50);
+    CHECK(same_px(px(g_img, 76, 128), px(g_ref, 76, 128)));
+    CHECK(same_px(px(g_img, 224, 128), px(g_ref, 224, 128)));
+
+    /* The glow texture emits on the right half of each quad. Test both material paths. */
+    fill_rgba(glow, 4, 0, 0, 0, 255);
+    fill_rgba(glow + 16, 4, 255, 255, 255, 255);
+    glow_tex = mk_tex(SU_TEX_RGBA8_SRGB, 8, 1, glow);
+    pm_init(&paint, 0.25f);
+    paint.d.factors.emissive[0] = paint.d.factors.emissive[1] = paint.d.factors.emissive[2] = 0.25f;
+    paint.d.textures[SU_PAINT_SLOT_GLOW] = glow_tex;
+    memset(&pbr, 0, sizeof pbr);
+    pbr.factors = paint.d.factors;
+    pbr.textures[SU_ASSET_SLOT_EMISSIVE] = glow_tex;
+    for (i = 0; i < 2u; i++) {
+        uint32_t object;
+        if (i == 0u) {
+            CHECK(su_render_paint_material_create(g_r, &paint.d, &mat) == SU_OK);
+        } else {
+            CHECK(su_render_material_create(g_r, &pbr, &mat) == SU_OK);
+        }
+        objects[0].model = objects[1].model = quad_model(mat);
+        objects[0].paint_layer = objects[1].paint_layer = 0;
+        objects[0].flags = objects[1].flags = 0;
+        CHECK(render(&scene, 0, g_ref));
+        objects[0].flags = objects[1].flags = SU_RENDER_OBJECT_EMISSIVE_TINT;
+        objects[0].emissive_tint[0] = 2.0f;
+        objects[1].emissive_tint[1] = 2.0f;
+        CHECK(render(&scene, 0, g_img));
+        CHECK(su_render_stats(g_r, &stats) == SU_OK);
+        CHECK(stats.draws == 3u && stats.draw_instances == 2u); /* model, distortion resolve, tonemapping */
+        CHECK(px(g_img, 76, 128)[0] > px(g_ref, 76, 128)[0] + 25);
+        CHECK(px(g_img, 76, 128)[1] < px(g_ref, 76, 128)[1] - 25);
+        CHECK(px(g_img, 224, 128)[1] > px(g_ref, 224, 128)[1] + 25);
+        CHECK(px(g_img, 224, 128)[0] < px(g_ref, 224, 128)[0] - 25);
+        CHECK(same_px(px(g_img, 32, 128), px(g_ref, 32, 128)));
+        CHECK(same_px(px(g_img, 180, 128), px(g_ref, 180, 128)));
+
+        /* Reference the authored emission instead of clipping out texture filtering at the mask edges. */
+        for (object = 0; object < 2u; object++) {
+            float *emission = i == 0u ? paint.d.factors.emissive : pbr.factors.emissive;
+            emission[0] = object == 0u ? 0.5f : 0.0f;
+            emission[1] = object == 1u ? 0.5f : 0.0f;
+            emission[2] = 0.0f;
+            if (i == 0u) {
+                CHECK(su_render_paint_material_create(g_r, &paint.d, &mat) == SU_OK);
+            } else {
+                CHECK(su_render_material_create(g_r, &pbr, &mat) == SU_OK);
+            }
+            objects[object].model = quad_model(mat);
+            objects[object].flags = 0;
+        }
+        CHECK(render(&scene, 0, authored));
+        CHECK(memcmp(g_img, authored, sizeof g_img) == 0);
+    }
+    g_obj = NULL;
+    g_obj_count = 1;
+}
+
 static void test_point_lights(void) {
     Scene scene;
     Pm paint;
@@ -2447,6 +2559,7 @@ int main(int argc, char **argv) {
         return g_fail ? 1 : 0;
     }
     test_mask_channels();
+    test_instance_material();
     test_point_lights();
     test_overlay();
     test_blend_order();

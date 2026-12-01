@@ -14,8 +14,9 @@ layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec4 v_tangent;
 layout(location = 3) in vec4 v_uv;
 layout(location = 4) in vec4 v_tint;
-layout(location = 5) in float v_emissive;
+layout(location = 5) flat in vec4 v_emission;
 layout(location = 6) flat in uvec4 v_light_mask;
+layout(location = 7) flat in vec4 v_paint; // shared vertex interface; paint.frag uses this input
 
 layout(set = 1, binding = 0) uniform sampler2D t_base;
 layout(set = 1, binding = 1) uniform sampler2D t_mr;
@@ -45,7 +46,7 @@ void main() {
     if (mat.misc.y == 1.0 && base.a < mat.misc.x) {
         discard;
     }
-    vec3 emit = mat.emissive.rgb * texture(t_emissive, uv_of(3u)).rgb * v_emissive;
+    vec3 emit = mat.emissive.rgb * texture(t_emissive, uv_of(3u)).rgb * v_emission.x * v_emission.yzw;
     if (mat.misc.z != 0.0) {
         o_color = vec4(base.rgb + emit, mat.misc.y == 2.0 ? base.a : 1.0);
         return;

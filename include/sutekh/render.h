@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 14u
+#define SU_RENDER_API_VERSION 15u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -636,7 +636,7 @@ typedef struct SuRenderMaterialDesc {
  *
  * A second material model beside PBR-lite, for craft painted through a mask. A paint material is created with
  * su_render_paint_material_create (or comes from a pack, material entries of type_version 2, see sutekh/asset.h);
- * meshes reference it like any other material, and PBR-lite materials, goldens and every existing path are untouched.
+ * meshes reference it like any other material.
  *
  * Texture slots (SU_PAINT_SLOT_*, colour space per slot, enforced at creation: SRGB slots refuse non-sRGB formats and
  * LINEAR slots refuse sRGB ones, SU_E_INVALID_ARGUMENT):
@@ -655,6 +655,8 @@ typedef struct SuRenderMaterialDesc {
  *       (emissive_strength)
  *   for i = 0 .. layer_count - 1, k = layer_order[i]:           (later layers sit on top of earlier ones)
  *       w = clamp(mask[k]) * clamp(layer[k].opacity)            mask[k] is channel k (r g b a) of the mask map
+ *       C_k is the authored layer colour, or object.paint_color when object.paint_layer is k + 1 (1 = R,
+ *       2 = G, 3 = B, 4 = A). The material supplies the mask texture, UVs, opacity and blend mode.
  *       lerp:      A = mix(A, C_k, w)    R = mix(R, r_k, w)    M = mix(M, m_k, w)
  *       multiply:  A = mix(A, A * C_k, w) R = mix(R, R * r_k, w) M = mix(M, M * m_k, w)
  *       tint:      A = mix(A, albedo.rgb * C_k, w)   R, M as lerp   (albedo.rgb: the raw albedo map, without base_color
@@ -677,7 +679,8 @@ typedef struct SuRenderMaterialDesc {
  * GGX importance sampling at roughness = mip / (mips - 1)). Without it both come from the procedural sky exactly as
  * PBR-lite does. Both are multiplied by env_intensity (0 = 1).
  *
- * object.emissive multiplies the glow (a per-instance glow multiplier: pulse lights and engines with it); 0 = no glow. */
+ * object.emissive scales the glow; 0 = no glow. With SU_RENDER_OBJECT_EMISSIVE_TINT, object.emissive_tint
+ * also multiplies the final emission RGB of both paint and PBR-lite materials, including any layer glow tint. */
 #define SU_PAINT_SLOT_SPECULAR 8u
 #define SU_PAINT_SLOT_DETAIL_MATERIAL 9u
 #define SU_PAINT_SLOT_DETAIL_NORMAL 10u
@@ -826,6 +829,8 @@ SU_RENDER_API void su_env_sky_faces(uint32_t size, const SuRenderLighting *light
 SU_RENDER_API uint32_t su_render_env_from_sky(SuRenderer *r, uint32_t size, const SuRenderLighting *light,
                                               SuRenderHandle *out);
 
+/* API 15 adds per-object material fields. Rebuild callers against this header for the updated array stride.
+ * Zero-initialize the fields before opting into a paint layer or emissive tint. */
 typedef struct SuRenderObject {
     SuWorldPos pos;                    /* Q32.32 */
     SuQuatf rot;
@@ -840,9 +845,14 @@ typedef struct SuRenderObject {
                                         * the inverse transpose (correct shading under stretch); culling and LOD use the
                                         * largest axis scale for the bounding spheres. */
     uint32_t flags;                    /* SU_RENDER_OBJECT_*; 0 = default (casts sun shadows when they are on) */
+    float paint_color[3];              /* linear RGB replacing the selected paint layer's authored colour */
+    uint32_t paint_layer;              /* 1..4 selects its RGBA mask channel; 0 or > 4 uses authored colours */
+    float emissive_tint[3];            /* linear RGB multiplier, enabled by SU_RENDER_OBJECT_EMISSIVE_TINT */
+    uint32_t material_reserved;        /* zero */
 } SuRenderObject;
 
 #define SU_RENDER_OBJECT_NO_SHADOW 0x1u /* never casts a sun shadow (effects, tiny objects); it still receives them */
+#define SU_RENDER_OBJECT_EMISSIVE_TINT 0x2u /* apply emissive_tint; otherwise use the authored emission colour */
 
 /* Directional sun shadows (optional, off by default): one shadow map fitted each frame in the sun's frame.
  *
