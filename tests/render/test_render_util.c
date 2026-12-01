@@ -67,6 +67,65 @@ static void test_projection(void) {
     }
 }
 
+static void test_screen_picking(void) {
+    const SuMat4f ortho = su_mat4f_ortho_rz(-3, 7, -2, 4, 1, 21);
+    const SuMat4f view = su_mat4f_look_at(v3(2, 8, 5), v3(0, 0, 0), v3(0, 1, 0));
+    const SuVec3f target = {1.0f, 0.0f, -0.5f};
+    const SuVec3f up = {0.0f, 1.0f, 0.0f};
+    SuVec3f corner = su_mat4f_transform_point(ortho, v3(-3, 4, -1), NULL);
+    SuRay3f ray = {0};
+    SuVec3f hit = {0};
+    int aspect, mode;
+    CHECK(near(corner.x, -1, 1e-6f) && near(corner.y, -1, 1e-6f) && near(corner.z, 1, 1e-6f));
+    corner = su_mat4f_transform_point(ortho, v3(7, -2, -21), NULL);
+    CHECK(near(corner.x, 1, 1e-6f) && near(corner.y, 1, 1e-6f) && near(corner.z, 0, 1e-6f));
+
+    for (aspect = 0; aspect < 2; aspect++) {
+        const float width = aspect == 0 ? 960.0f : 360.0f;
+        const float height = 540.0f;
+        const SuMat4f projections[] = {
+            su_mat4f_perspective(1.1f, width / height, 0.25f, 100.0f),
+            su_mat4f_perspective_rz(1.1f, width / height, 0.25f),
+            su_mat4f_ortho_rz(-4 * width / height, 4 * width / height, -4, 4, 0.25f, 50.0f)
+        };
+        for (mode = 0; mode < 3; mode++) {
+            SuMat4f vp = su_mat4f_mul(projections[mode], view);
+            SuVec3f ndc = su_mat4f_transform_point(vp, target, NULL);
+            float x = (ndc.x + 1.0f) * width * 0.5f;
+            float y = (ndc.y + 1.0f) * height * 0.5f;
+            SuRay3f dense = {0};
+            CHECK(su_camera_screen_ray(vp, x, y, width, height, mode != 0, &ray));
+            CHECK(su_camera_screen_ray(vp, 1.5f * x, 1.5f * y, 1.5f * width, 1.5f * height, mode != 0, &dense));
+            CHECK(near(ray.direction.x, dense.direction.x, 1e-6f) &&
+                  near(ray.direction.y, dense.direction.y, 1e-6f) &&
+                  near(ray.direction.z, dense.direction.z, 1e-6f));
+            CHECK(near(ray.origin.x, dense.origin.x, 1e-5f) && near(ray.origin.y, dense.origin.y, 1e-5f) &&
+                  near(ray.origin.z, dense.origin.z, 1e-5f));
+            CHECK(su_ray_plane_intersect(ray, target, up, &hit));
+            CHECK(near(hit.x, target.x, 1e-5f) && near(hit.y, target.y, 1e-5f) && near(hit.z, target.z, 1e-5f));
+            if (mode == 2) {
+                CHECK(su_camera_screen_ray(vp, 0, 0, width, height, 1, &dense));
+                CHECK(near(ray.direction.x, dense.direction.x, 1e-6f) &&
+                      near(ray.direction.y, dense.direction.y, 1e-6f) &&
+                      near(ray.direction.z, dense.direction.z, 1e-6f) && fabsf(ray.origin.x - dense.origin.x) > 0.1f);
+            }
+        }
+    }
+    CHECK(!su_camera_screen_ray((SuMat4f){{0}}, 1, 1, 2, 2, 1, &ray));
+    CHECK(!su_camera_screen_ray(ortho, 1, 1, 0, 2, 1, &ray));
+    CHECK(!su_camera_screen_ray(ortho, NAN, 1, 2, 2, 1, &ray));
+    ray.origin = v3(0, 1, 0);
+    ray.direction = v3(1, 0, 0);
+    hit = v3(9, 9, 9);
+    CHECK(!su_ray_plane_intersect(ray, target, up, &hit) && hit.y == 9);
+    CHECK(!su_ray_plane_intersect(ray, ray.origin, up, NULL)); /* coplanar */
+    ray.direction = v3(0, 2, 0);
+    CHECK(!su_ray_plane_intersect(ray, target, up, &hit) && hit.y == 9);
+    CHECK(!su_ray_plane_intersect(ray, target, v3(0, 0, 0), NULL));
+    CHECK(su_ray_plane_intersect(ray, v3(0, 3, 0), v3(0, -4, 0), &hit) && hit.y == 3);
+    CHECK(su_ray_plane_intersect(ray, ray.origin, up, &hit) && hit.y == 1);
+}
+
 static void test_quat_and_cameras(void) {
     SuQuatf yaw90 = {0.0f, 0.70710678f, 0.0f, 0.70710678f}; /* +90 degrees about +y */
     SuQuatf id = {0, 0, 0, 1};
@@ -470,6 +529,7 @@ static void test_hud_batches(void) {
 
 int main(void) {
     test_projection();
+    test_screen_picking();
     test_quat_and_cameras();
     test_meshes();
     test_debug_lines();

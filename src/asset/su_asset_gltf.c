@@ -246,25 +246,20 @@ static float srgb_to_linear(float s) {
 
 /* Linear value at which the sRGB code k + 1 starts (rounding of the encoded value): code(l) is the number of these
  * thresholds that l reaches. Equals rounding srgb(l) * 255 (ties aside) without a pow per texel. */
-static float g_srgb_up[255];
-
-static void srgb_thresholds(void) {
+static void srgb_thresholds(float up[255]) {
     int k;
-    if (g_srgb_up[254] != 0.0f) {
-        return;
-    }
     for (k = 0; k < 255; k++) {
         float s = ((float)k + 0.5f) / 255.0f;
-        g_srgb_up[k] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+        up[k] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
     }
 }
 
-static uint8_t linear_to_srgb8(float l) {
+static uint8_t linear_to_srgb8(float l, const float *up) {
     int lo = 0;
     int hi = 255; /* answer in [0, 255]: the count of thresholds <= l */
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        if (g_srgb_up[mid] <= l) {
+        if (up[mid] <= l) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -274,7 +269,8 @@ static uint8_t linear_to_srgb8(float l) {
 }
 
 /* Halves an RGBA8 image (2x2 box; odd edges reuse the last texel). role 0 sRGB, 1 linear, 2 normal map. */
-static uint8_t *halve(const uint8_t *src, uint32_t w, uint32_t h, int role, const float *lut, uint32_t *ow, uint32_t *oh) {
+static uint8_t *halve(const uint8_t *src, uint32_t w, uint32_t h, int role, const float *lut,
+                      const float *up, uint32_t *ow, uint32_t *oh) {
     uint32_t nw = w > 1u ? w / 2u : 1u;
     uint32_t nh = h > 1u ? h / 2u : 1u;
     uint8_t *dst = malloc((size_t)nw * nh * 4u);
@@ -312,7 +308,7 @@ static uint8_t *halve(const uint8_t *src, uint32_t w, uint32_t h, int role, cons
                 }
             }
             for (k = 0; k < 4; k++) {
-                o[k] = role == 0 && k < 3 ? linear_to_srgb8(acc[k]) : (uint8_t)(acc[k] * 255.0f + 0.5f);
+                o[k] = role == 0 && k < 3 ? linear_to_srgb8(acc[k], up) : (uint8_t)(acc[k] * 255.0f + 0.5f);
             }
         }
     }
@@ -322,21 +318,25 @@ static uint8_t *halve(const uint8_t *src, uint32_t w, uint32_t h, int role, cons
 }
 
 /* Writes an RGBA8 texture with a generated mip chain; takes ownership of base. */
-static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint32_t h, int role) {
+static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint32_t h, int role,
+                          int preserve_linear_alpha) {
     uint8_t *levels[SU_ASSET_MAX_MIPS];
     uint32_t n = 0;
     uint32_t i;
     uint32_t st;
     uint32_t fmt = role == 0 ? SU_TEX_RGBA8_SRGB : SU_TEX_RGBA8_UNORM;
     float lut[256];
-    srgb_thresholds();
-    for (i = 0; i < 256u; i++) {
-        lut[i] = srgb_to_linear((float)i / 255.0f);
+    float up[255];
+    if (role == 0) {
+        srgb_thresholds(up);
+        for (i = 0; i < 256u; i++) {
+            lut[i] = srgb_to_linear((float)i / 255.0f);
+        }
     }
     while (w > c->max_tex || h > c->max_tex) {
         uint32_t nw;
         uint32_t nh;
-        uint8_t *s = halve(base, w, h, role, lut, &nw, &nh);
+        uint8_t *s = halve(base, w, h, role, lut, up, &nw, &nh);
         free(base);
         if (s == NULL) {
             return SU_E_RESOURCE_LIMIT;
@@ -352,7 +352,7 @@ static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint3
         while ((lw > 1u || lh > 1u) && n < SU_ASSET_MAX_MIPS) {
             uint32_t nw;
             uint32_t nh;
-            uint8_t *s = halve(levels[n - 1u], lw, lh, role, lut, &nw, &nh);
+            uint8_t *s = halve(levels[n - 1u], lw, lh, role, lut, up, &nw, &nh);
             if (s == NULL) {
                 for (i = 0; i < n; i++) {
                     free(levels[i]);
@@ -368,10 +368,16 @@ static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint3
         /* block-compress every level in place of the RGBA8 one */
         int alpha = 0;
         uint64_t k;
-        for (k = 0; k < (uint64_t)w * h && role == 0; k++) {
+        for (k = 0; k < (uint64_t)w * h && (role == 0 || preserve_linear_alpha); k++) {
             alpha |= levels[0][k * 4u + 3u] != 255u;
         }
-        fmt = role == 2 ? SU_TEX_BC5_UNORM : role == 1 ? SU_TEX_BC1_UNORM : alpha ? SU_TEX_BC3_SRGB : SU_TEX_BC1_SRGB;
+        if (role == 2) {
+            fmt = SU_TEX_BC5_UNORM;
+        } else if (role == 1) {
+            fmt = alpha ? SU_TEX_BC3_UNORM : SU_TEX_BC1_UNORM;
+        } else {
+            fmt = alpha ? SU_TEX_BC3_SRGB : SU_TEX_BC1_SRGB;
+        }
         for (i = 0; i < n; i++) {
             uint32_t lw = w >> i ? w >> i : 1u;
             uint32_t lh = h >> i ? h >> i : 1u;
@@ -483,7 +489,7 @@ static uint32_t put_ktx2(Cook *c, uint64_t id, const uint8_t *b, size_t len, int
             return SU_E_RESOURCE_LIMIT;
         }
         memcpy(copy, mips[0], (size_t)w * h * 4u);
-        return put_rgba8(c, id, copy, w, h, role);
+        return put_rgba8(c, id, copy, w, h, role, 0);
     }
     for (i = 0; i < levels; i++) {
         c->rep->texture_bytes += su_asset_texture_level_size(fmt, w >> i ? w >> i : 1u, h >> i ? h >> i : 1u);
@@ -560,7 +566,7 @@ static uint64_t cook_texture(Cook *c, const cgltf_texture *t, int role, uint32_t
                 *st = SU_E_RESOURCE_LIMIT;
             } else {
                 memcpy(copy, px, (size_t)w * (size_t)h * 4u);
-                *st = put_rgba8(c, id, copy, (uint32_t)w, (uint32_t)h, role);
+                *st = put_rgba8(c, id, copy, (uint32_t)w, (uint32_t)h, role, 0);
             }
         }
         stbi_image_free(px);
@@ -1579,6 +1585,92 @@ uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options,
     cgltf_free(c.data);
     if (st != SU_OK && message != NULL && message[0] == '\0') {
         msgf(message, "%s: cook failed (status %u)", path, (unsigned)st);
+    }
+    return st;
+}
+
+/* Read into bounded memory so the header check and decoder see the same bytes. */
+static uint32_t read_standalone_image(const char *path, uint8_t **encoded, int *size) {
+    FILE *file = fopen(path, "rb");
+    long len;
+    uint32_t st = SU_E_IO;
+    if (file == NULL) {
+        return st;
+    }
+    if (fseek(file, 0, SEEK_END) == 0 && (len = ftell(file)) >= 0 && fseek(file, 0, SEEK_SET) == 0) {
+        if (len > 128L * 1024L * 1024L) {
+            st = SU_E_RESOURCE_LIMIT;
+        } else if (len == 0) {
+            st = SU_E_PARSE;
+        } else {
+            *encoded = malloc((size_t)len);
+            if (*encoded == NULL) {
+                st = SU_E_RESOURCE_LIMIT;
+            } else if (fread(*encoded, 1, (size_t)len, file) == (size_t)len) {
+                *size = (int)len;
+                st = SU_OK;
+            }
+        }
+    }
+    fclose(file);
+    return st;
+}
+
+uint32_t su_asset_cook_image(const char *path, uint64_t texture_id, uint32_t format, const SuAssetCookOptions *options,
+                             uint8_t **pak, size_t *pak_len, char message[256]) {
+    Cook c = {0};
+    SuAssetCookReport report = {0};
+    uint8_t *encoded = NULL;
+    int size = 0, w, h, comp;
+    uint32_t st;
+    if (message != NULL) {
+        message[0] = '\0';
+    }
+    if (pak != NULL) {
+        *pak = NULL;
+    }
+    if (pak_len != NULL) {
+        *pak_len = 0;
+    }
+    if (path == NULL || texture_id == 0u || pak == NULL || pak_len == NULL ||
+        (format != SU_TEX_RGBA8_SRGB && format != SU_TEX_RGBA8_UNORM) ||
+        (options != NULL && (options->struct_size != sizeof *options ||
+                             (options->flags & ~(SU_ASSET_COOK_NO_MIPS | SU_ASSET_COOK_BC)) != 0u))) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    c.rep = &report;
+    c.opt = options;
+    c.max_tex = options != NULL && options->max_texture_size != 0u ? options->max_texture_size : 4096u;
+    st = read_standalone_image(path, &encoded, &size);
+    if (st == SU_OK) {
+        if (!stbi_info_from_memory(encoded, size, &w, &h, &comp) || w <= 0 || h <= 0) {
+            st = SU_E_PARSE;
+        } else if ((uint32_t)w > c.max_tex || (uint32_t)h > c.max_tex || w > 16384 || h > 16384 ||
+                   (uint64_t)w * (uint64_t)h > 16u * 1024u * 1024u) {
+            st = SU_E_RESOURCE_LIMIT;
+        } else {
+            uint8_t *pixels = stbi_load_from_memory(encoded, size, &w, &h, &comp, 4);
+            if (pixels == NULL) {
+                st = SU_E_PARSE;
+            } else {
+                st = su_asset_writer_create(&c.w);
+                if (st == SU_OK) {
+                    /* stb_image uses malloc/free with the pinned configuration. put_rgba8 takes ownership. */
+                    st = put_rgba8(&c, texture_id, pixels, (uint32_t)w, (uint32_t)h,
+                                  format == SU_TEX_RGBA8_SRGB ? 0 : 1, 1);
+                    if (st == SU_OK) {
+                        st = su_asset_writer_finish(c.w, pak, pak_len);
+                    }
+                } else {
+                    stbi_image_free(pixels);
+                }
+                su_asset_writer_destroy(c.w);
+            }
+        }
+    }
+    free(encoded);
+    if (st != SU_OK) {
+        msgf(message, "%s: image cook failed (status %u)", path, (unsigned)st);
     }
     return st;
 }

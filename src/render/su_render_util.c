@@ -3,6 +3,7 @@
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
 #include "sutekh/render.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -518,6 +519,111 @@ SuMat4f su_mat4f_perspective_rz(float fov_y, float aspect, float near_z) {
     r.m[11] = -1.0f;
     r.m[14] = near_z;
     return r;
+}
+
+SuMat4f su_mat4f_ortho_rz(float left, float right, float bottom, float top, float near_z, float far_z) {
+    SuMat4f r = su_mat4f_identity();
+    r.m[0] = 2.0f / (right - left);
+    r.m[5] = -2.0f / (top - bottom);
+    r.m[10] = 1.0f / (far_z - near_z);
+    r.m[12] = -(right + left) / (right - left);
+    r.m[13] = (top + bottom) / (top - bottom);
+    r.m[14] = far_z / (far_z - near_z);
+    return r;
+}
+
+int su_camera_screen_ray(SuMat4f vp, float x, float y, float width, float height, int reversed_z, SuRay3f *out) {
+    double a[4][6];
+    double dx, dy, dz, len;
+    double near_point[3];
+    int row, col, k;
+    if (out == NULL || !(width > 0.0f) || !(height > 0.0f) ||
+        !isfinite(width) || !isfinite(height) || !isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    for (row = 0; row < 4; row++) {
+        for (col = 0; col < 4; col++) {
+            a[row][col] = vp.m[col * 4 + row];
+            if (!isfinite(a[row][col])) {
+                return 0;
+            }
+        }
+    }
+    a[0][4] = a[0][5] = 2.0 * (double)x / width - 1.0;
+    a[1][4] = a[1][5] = 2.0 * (double)y / height - 1.0;
+    a[2][4] = reversed_z ? 1.0 : 0.0;
+    a[2][5] = 0.5; /* Interior depth is finite even for infinite-far projections. */
+    a[3][4] = a[3][5] = 1.0;
+
+    /* Solve for both homogeneous world points with partial pivoting. */
+    for (col = 0; col < 4; col++) {
+        int pivot = col;
+        double divisor;
+        for (row = col + 1; row < 4; row++) {
+            if (fabs(a[row][col]) > fabs(a[pivot][col])) {
+                pivot = row;
+            }
+        }
+        divisor = a[pivot][col];
+        if (divisor == 0.0) {
+            return 0;
+        }
+        for (k = col; k < 6; k++) {
+            const double value = a[pivot][k];
+            a[pivot][k] = a[col][k];
+            a[col][k] = value / divisor;
+        }
+        for (row = 0; row < 4; row++) {
+            if (row != col) {
+                const double factor = a[row][col];
+                for (k = col; k < 6; k++) {
+                    a[row][k] -= factor * a[col][k];
+                }
+            }
+        }
+    }
+    if (a[3][4] == 0.0 || a[3][5] == 0.0) {
+        return 0;
+    }
+    for (k = 0; k < 3; k++) {
+        near_point[k] = a[k][4] / a[3][4];
+        if (!isfinite(near_point[k]) || fabs(near_point[k]) > FLT_MAX) {
+            return 0;
+        }
+    }
+    dx = a[0][5] / a[3][5] - near_point[0];
+    dy = a[1][5] / a[3][5] - near_point[1];
+    dz = a[2][5] / a[3][5] - near_point[2];
+    len = hypot(hypot(dx, dy), dz);
+    if (!(len > 0.0) || !isfinite(len)) {
+        return 0;
+    }
+    out->origin = v3((float)near_point[0], (float)near_point[1], (float)near_point[2]);
+    out->direction = v3((float)(dx / len), (float)(dy / len), (float)(dz / len));
+    return 1;
+}
+
+int su_ray_plane_intersect(SuRay3f ray, SuVec3f plane_point, SuVec3f n, SuVec3f *out_point) {
+    const SuVec3f d = ray.direction;
+    const SuVec3f o = ray.origin;
+    const double denom = (double)d.x * n.x + (double)d.y * n.y + (double)d.z * n.z;
+    const double lengths = hypot(hypot(d.x, d.y), d.z) * hypot(hypot(n.x, n.y), n.z);
+    double t, x, y, z;
+    if (!isfinite(lengths) || fabs(denom) <= 1e-7 * lengths) {
+        return 0;
+    }
+    t = (((double)plane_point.x - o.x) * n.x + ((double)plane_point.y - o.y) * n.y +
+         ((double)plane_point.z - o.z) * n.z) / denom;
+    x = o.x + t * d.x;
+    y = o.y + t * d.y;
+    z = o.z + t * d.z;
+    if (!(t >= 0.0) || !(fabs(x) <= FLT_MAX && fabs(y) <= FLT_MAX && fabs(z) <= FLT_MAX)) {
+        return 0;
+    }
+    if (out_point != NULL) {
+        *out_point = v3((float)x, (float)y, (float)z);
+    }
+    return 1;
 }
 
 /* ---------- culling and LOD ---------- */

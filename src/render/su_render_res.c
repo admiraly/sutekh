@@ -1989,7 +1989,8 @@ uint32_t su_render_upload_pak(SuRenderer *r, const SuAssetPak *pak, uint64_t mod
         }
     }
     out->ids = ids;
-    if (st == SU_OK && out->model == 0u) {
+    if (st == SU_OK && out->model == 0u &&
+        (model_id != 0u || out->textures == 0u || out->textures != out->count)) {
         st = su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "the pack has no model%s", model_id != 0u ? " with that id" : "");
     }
     if (st != SU_OK) {
