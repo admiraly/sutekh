@@ -12,6 +12,7 @@
 #include "ir/su_sha256.h"
 #include "su_thread.h"
 #include "sutekh/asset.h"
+#include "sutekh/hud_font.h"
 
 _Static_assert(sizeof(SuAssetVertex) == 56, "vertex layout");
 _Static_assert(sizeof(SuAssetSubmesh) == 32, "submesh layout");
@@ -497,6 +498,25 @@ uint32_t su_asset_writer_add_model(SuAssetWriter *w, uint64_t id, const SuAssetM
     return writer_put(w, id, SU_ASSET_MODEL, buf, size);
 }
 
+uint32_t su_asset_writer_add_hud_font(SuAssetWriter *w, uint64_t id, const void *bytes, size_t size) {
+    SuHudFont font;
+    uint8_t *copy;
+    uint32_t st;
+    if (w == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    st = su_hud_font_open(bytes, size, &font);
+    if (st != SU_OK) {
+        return st;
+    }
+    copy = malloc(size);
+    if (copy == NULL) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    memcpy(copy, bytes, size);
+    return writer_put(w, id, SU_ASSET_HUD_FONT, copy, size);
+}
+
 static int cmp_entry(const void *a, const void *b) {
     const WEntry *x = a;
     const WEntry *y = b;
@@ -880,7 +900,7 @@ uint32_t su_asset_pak_open(const void *bytes, size_t len, uint32_t flags, SuAsse
         en->size = rd64(e + 24);
         memcpy(en->sha256, e + 32, 32);
         if (en->id == 0u || (i > 0u && en->id <= p->entries[i - 1u].id) || en->type < SU_ASSET_MESH ||
-            en->type > SU_ASSET_MODEL ||
+            en->type > SU_ASSET_HUD_FONT ||
             (en->type_version != 1u && !(en->type == SU_ASSET_MATERIAL && en->type_version == 2u)) || (en->offset & 15u) != 0u || en->offset < prev_end ||
             en->offset > (uint64_t)len || en->size > (uint64_t)len - en->offset) {
             msgf(message, "entry %u: id order, type, version or byte range invalid", (unsigned)i);
@@ -911,6 +931,15 @@ uint32_t su_asset_pak_open(const void *bytes, size_t len, uint32_t flags, SuAsse
         case SU_ASSET_MATERIAL:
             st = check_material(p, i, message);
             break;
+        case SU_ASSET_HUD_FONT: {
+            const SuAssetEntry *entry = &p->entries[i];
+            SuHudFont font;
+            st = su_hud_font_open(b + entry->offset, (size_t)entry->size, &font);
+            if (st != SU_OK) {
+                msgf(message, "HUD font entry %u: invalid SUF1 payload", (unsigned)i);
+            }
+            break;
+        }
         default:
             st = check_model(p, i, message);
             break;
@@ -1064,6 +1093,16 @@ uint32_t su_asset_pak_paint(const SuAssetPak *pak, uint64_t id, SuAssetPaint *ou
     }
     memcpy(out, payload(pak, i) + sizeof(SuAssetMaterial), sizeof *out);
     return SU_OK;
+}
+
+uint32_t su_asset_pak_hud_font(const SuAssetPak *pak, uint64_t id, SuHudFont *out) {
+    uint32_t index;
+    const SuAssetEntry *entry;
+    if (out == NULL || su_asset_pak_find(pak, id, SU_ASSET_HUD_FONT, &index) != SU_OK) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    entry = &pak->entries[index];
+    return su_hud_font_open(pak->bytes + entry->offset, (size_t)entry->size, out);
 }
 
 uint32_t su_asset_pak_model(const SuAssetPak *pak, uint64_t id, SuAssetModelView *out) {

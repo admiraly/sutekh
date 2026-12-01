@@ -26,6 +26,8 @@ static const char *type_name(uint32_t t) {
         return "texture";
     case SU_ASSET_MATERIAL:
         return "material";
+    case SU_ASSET_HUD_FONT:
+        return "hud_font";
     case SU_ASSET_MODEL:
         return "model";
     default:
