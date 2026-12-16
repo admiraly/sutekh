@@ -734,7 +734,7 @@ target_compile_definitions(sutekh_host PRIVATE SUTEKH_HOST_BUILD SUTEKH_VERSION_
                            PUBLIC SUTEKH_HOST_DLL)
 target_link_libraries(sutekh_host PRIVATE su_vm su_world su_ents su_ir su_jobs su_cmdq su_platform)
 set_target_properties(sutekh_host PROPERTIES C_VISIBILITY_PRESET hidden)
-set_target_properties(su_vm su_world su_ents su_ir su_jobs su_cmdq su_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(su_vm su_world su_ents su_util su_ir su_jobs su_cmdq su_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 sutekh_apply_warnings(sutekh_host)
 if(SUTEKH_BUILD_TESTS)
 add_executable(test_host tests/host/test_host.c)
