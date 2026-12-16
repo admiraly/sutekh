@@ -241,6 +241,50 @@ int main(void) {
     REQUIRE(su_ui_begin(t.ui, &t.frame) == SU_OK);
     REQUIRE(su_ui_add(t.ui, &leaf) == SU_OK);
     REQUIRE(su_ui_end(t.ui, NULL, NULL, 0, NULL) == SU_OK);
+
+    /* Atlas UV sub-rect, 2D lines, and gamepad focus/slider navigation. */
+    {
+        float uv[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        SuUiNode img = box(200u, SU_UI_PANEL, 16.0f, 16.0f);
+        img.texture = 99u;
+        img.rgba = 0xFFFFFFFFu;
+        su_hud_begin(&t.hud, t.verts, (uint32_t)(sizeof t.verts / sizeof t.verts[0]),
+                     t.frame.pixel_width, t.frame.pixel_height);
+        t.count = 0u;
+        REQUIRE(su_ui_begin(t.ui, &t.frame) == SU_OK);
+        REQUIRE(su_ui_add_uv(t.ui, &img, uv) == SU_OK);
+        REQUIRE(su_ui_line(t.ui, 10.0f, 10.0f, 90.0f, 50.0f, 2.0f, 0xFF00FF00u) == SU_OK);
+        REQUIRE(su_ui_end(t.ui, &t.hud, t.batches, 64u, &t.count) == SU_OK);
+        REQUIRE(t.count == 2u && t.batches[0].texture == 99u && t.batches[1].texture == 0u);
+        REQUIRE(t.verts[0].uv[0] == 0.25f && t.verts[0].uv[1] == 0.5f);
+        REQUIRE(t.verts[2].uv[0] == 0.75f && t.verts[2].uv[1] == 1.0f);
+
+        /* Gamepad directional focus, button click, and slider adjustment. */
+        t.slider = 0.5f;
+        memset(&t.input, 0, sizeof t.input);
+        t.input.pads[0].connected = 1u;
+        t.input.pads[0].buttons = SU_PAD_DPAD_DOWN;
+        step(&t, 0, 0, 0);
+        uint32_t first_nav = su_ui_nav_focus(t.ui);
+        REQUIRE(first_nav != 0u && (result(&t, first_nav).flags & SU_UI_NAV_FOCUSED) != 0u);
+
+        /* Focus the slider explicitly and nudge it right with D-pad. */
+        REQUIRE(su_ui_set_nav_focus(t.ui, 12u) == SU_OK);
+        t.input.pads[0].buttons = 0u;
+        step(&t, 0, 0, 0);
+        t.input.pads[0].buttons = SU_PAD_DPAD_RIGHT;
+        step(&t, 0, 0, 0);
+        REQUIRE(t.slider > 0.54f && t.slider < 0.56f && (result(&t, 12u).flags & SU_UI_CHANGED) != 0u);
+
+        /* Focus the button and press A to click it. */
+        REQUIRE(su_ui_set_nav_focus(t.ui, 11u) == SU_OK);
+        t.input.pads[0].buttons = 0u;
+        step(&t, 0, 0, 0);
+        t.input.pads[0].buttons = SU_PAD_A;
+        step(&t, 0, 0, 0);
+        REQUIRE((result(&t, 11u).flags & SU_UI_CLICKED) != 0u);
+    }
+
     free(arena);
     return 0;
 }

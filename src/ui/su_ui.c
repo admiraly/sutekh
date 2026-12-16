@@ -13,14 +13,23 @@
 #define UI_MAX_NODES 4096u
 #define UI_MAX_SCROLL 10u /* Clay 0.14 scroll registrations */
 #define UI_SCROLL_ID (UI_MAX_NODES + 1u)
+#define UI_MAX_LINES 512u
+#define UI_PAD_STICK_THRESH 16384
+
+typedef struct UiLine {
+    float x0, y0, x1, y1, thickness;
+    uint32_t rgba;
+} UiLine;
 
 typedef struct UiItem {
     SuUiNode node;
     SuUiResult result;
     SuUiRect layout;
+    float uv_rect[4];
     float shift_y, scroll_max;
     uint32_t parent, clay_id;
     bool overlay;
+    bool has_uv;
 } UiItem;
 
 struct SuUi {
@@ -30,7 +39,9 @@ struct SuUi {
     SuUiFrame frame;
     SuInputState input, previous;
     SuInputText text;
-    uint32_t capacity, count, parent, scroll_count, error, focus, active;
+    UiLine lines[UI_MAX_LINES];
+    uint32_t line_count;
+    uint32_t capacity, count, parent, scroll_count, error, focus, active, nav_focus;
     size_t caret;
     bool building, ready, select_all;
 };
@@ -118,6 +129,7 @@ uint32_t su_ui_begin(SuUi *ui, const SuUiFrame *frame) {
     ui->building = true;
     ui->ready = false;
     ui->count = 0u;
+    ui->line_count = 0u;
     ui->scroll_count = 0u;
     ui->parent = UI_NONE;
     ui->error = SU_OK;
@@ -250,6 +262,46 @@ uint32_t su_ui_pop(SuUi *ui) {
 uint32_t su_ui_add(SuUi *ui, const SuUiNode *node) {
     uint32_t status = su_ui_push(ui, node);
     return status == SU_OK ? su_ui_pop(ui) : status;
+}
+
+uint32_t su_ui_push_uv(SuUi *ui, const SuUiNode *node, const float uv_rect[4]) {
+    if (uv_rect != NULL &&
+        (!isfinite(uv_rect[0]) || !isfinite(uv_rect[1]) || !isfinite(uv_rect[2]) || !isfinite(uv_rect[3]))) {
+        if (ui != NULL && ui->building) {
+            ui->error = SU_E_INVALID_ARGUMENT;
+        }
+        return SU_E_INVALID_ARGUMENT;
+    }
+    uint32_t status = su_ui_push(ui, node);
+    if (status == SU_OK && uv_rect != NULL) {
+        UiItem *item = &ui->items[ui->parent];
+        item->has_uv = true;
+        memcpy(item->uv_rect, uv_rect, sizeof item->uv_rect);
+    }
+    return status;
+}
+
+uint32_t su_ui_add_uv(SuUi *ui, const SuUiNode *node, const float uv_rect[4]) {
+    uint32_t status = su_ui_push_uv(ui, node, uv_rect);
+    return status == SU_OK ? su_ui_pop(ui) : status;
+}
+
+uint32_t su_ui_line(SuUi *ui, float x0, float y0, float x1, float y1, float thickness, uint32_t rgba) {
+    if (ui == NULL || !ui->building) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (ui->error != SU_OK) {
+        return ui->error;
+    }
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
+        !isfinite(thickness) || thickness <= 0.0f) {
+        return ui->error = SU_E_INVALID_ARGUMENT;
+    }
+    if (ui->line_count >= UI_MAX_LINES) {
+        return ui->error = SU_E_RESOURCE_LIMIT;
+    }
+    ui->lines[ui->line_count++] = (UiLine){x0, y0, x1, y1, thickness, rgba};
+    return SU_OK;
 }
 
 static SuUiRect intersect(SuUiRect a, SuUiRect b) {
@@ -460,6 +512,127 @@ static UiItem *next_field(SuUi *ui, const UiItem *focused) {
     return NULL;
 }
 
+static bool is_interactive(const UiItem *item) {
+    return item->node.kind == SU_UI_BUTTON || item->node.kind == SU_UI_SLIDER || item->node.kind == SU_UI_TEXT_INPUT;
+}
+
+static bool pad_pressed(const SuUi *ui, uint32_t mask) {
+    return ui->input.pads[0].connected != 0u &&
+           (ui->input.pads[0].buttons & mask) != 0u &&
+           (ui->previous.pads[0].buttons & mask) == 0u;
+}
+
+static void pad_dir_edge(const SuUi *ui, int *dx_out, int *dy_out) {
+    int dx = 0, dy = 0;
+    if (ui->input.pads[0].connected != 0u) {
+        if (pad_pressed(ui, SU_PAD_DPAD_LEFT)) dx = -1;
+        else if (pad_pressed(ui, SU_PAD_DPAD_RIGHT)) dx = 1;
+        if (pad_pressed(ui, SU_PAD_DPAD_UP)) dy = -1;
+        else if (pad_pressed(ui, SU_PAD_DPAD_DOWN)) dy = 1;
+        if (dx == 0) {
+            int now_x = ui->input.pads[0].lx < -UI_PAD_STICK_THRESH ? -1
+                      : (ui->input.pads[0].lx > UI_PAD_STICK_THRESH ? 1 : 0);
+            int prev_x = ui->previous.pads[0].lx < -UI_PAD_STICK_THRESH ? -1
+                       : (ui->previous.pads[0].lx > UI_PAD_STICK_THRESH ? 1 : 0);
+            if (now_x != 0 && prev_x == 0) dx = now_x;
+        }
+        if (dy == 0) {
+            /* Pad +y is up, UI +y is down. */
+            int now_y = ui->input.pads[0].ly > UI_PAD_STICK_THRESH ? -1
+                      : (ui->input.pads[0].ly < -UI_PAD_STICK_THRESH ? 1 : 0);
+            int prev_y = ui->previous.pads[0].ly > UI_PAD_STICK_THRESH ? -1
+                       : (ui->previous.pads[0].ly < -UI_PAD_STICK_THRESH ? 1 : 0);
+            if (now_y != 0 && prev_y == 0) dy = now_y;
+        }
+    }
+    *dx_out = dx;
+    *dy_out = dy;
+}
+
+static UiItem *pick_nav_neighbor(SuUi *ui, const UiItem *current, int dx, int dy) {
+    UiItem *best = NULL;
+    float best_score = 1e30f;
+    if (current == NULL) {
+        for (uint32_t i = 0; i < ui->count; ++i) {
+            if (is_interactive(&ui->items[i])) {
+                return &ui->items[i];
+            }
+        }
+        return NULL;
+    }
+    float cx = current->result.rect.x + current->result.rect.width * 0.5f;
+    float cy = current->result.rect.y + current->result.rect.height * 0.5f;
+    for (uint32_t i = 0; i < ui->count; ++i) {
+        UiItem *cand = &ui->items[i];
+        if (cand == current || !is_interactive(cand)) {
+            continue;
+        }
+        float tx = cand->result.rect.x + cand->result.rect.width * 0.5f;
+        float ty = cand->result.rect.y + cand->result.rect.height * 0.5f;
+        float vx = tx - cx;
+        float vy = ty - cy;
+        float primary = vx * (float)dx + vy * (float)dy;
+        if (primary <= 1.0f) {
+            continue;
+        }
+        float cross = fabsf(vx * (float)(-dy) + vy * (float)dx);
+        float score = primary + cross * 2.5f;
+        if (score < best_score) {
+            best_score = score;
+            best = cand;
+        }
+    }
+    return best != NULL ? best : (UiItem *)current;
+}
+
+static void route_gamepad_nav(SuUi *ui) {
+    UiItem *nav = find(ui, ui->nav_focus);
+    if (nav != NULL && !is_interactive(nav)) {
+        ui->nav_focus = 0u;
+        nav = NULL;
+    }
+    int dx = 0, dy = 0;
+    pad_dir_edge(ui, &dx, &dy);
+    if (nav != NULL && nav->node.kind == SU_UI_SLIDER && dx != 0) {
+        float next = clamp_value(*nav->node.value + (float)dx * 0.05f, 1.0f);
+        if (next != *nav->node.value) {
+            *nav->node.value = next;
+            nav->result.flags |= SU_UI_CHANGED;
+        }
+        dx = 0;
+    }
+    if (dx != 0 || dy != 0) {
+        UiItem *next = pick_nav_neighbor(ui, nav, dx, dy);
+        if (next != NULL) {
+            ui->nav_focus = next->node.id;
+            nav = next;
+        }
+    }
+    if (pad_pressed(ui, SU_PAD_A)) {
+        if (nav == NULL) {
+            nav = pick_nav_neighbor(ui, NULL, 0, 1);
+            if (nav != NULL) {
+                ui->nav_focus = nav->node.id;
+            }
+        } else if (nav->node.kind == SU_UI_BUTTON) {
+            nav->result.flags |= SU_UI_CLICKED;
+        } else if (nav->node.kind == SU_UI_TEXT_INPUT) {
+            set_focus(ui, nav);
+        }
+    }
+    if (pad_pressed(ui, SU_PAD_B)) {
+        if (ui->focus != 0u) {
+            set_focus(ui, NULL);
+        } else {
+            ui->nav_focus = 0u;
+            nav = NULL;
+        }
+    }
+    if (nav != NULL) {
+        nav->result.flags |= SU_UI_NAV_FOCUSED;
+    }
+}
+
 static void route_input(SuUi *ui) {
     const bool lost = (ui->input.flags & SU_INPUT_FLAG_FOCUS_LOST) != 0u;
     const bool inside = !lost && ui->input.pointer_inside != 0u &&
@@ -534,6 +707,7 @@ static void route_input(SuUi *ui) {
     if (focus != NULL) {
         edit_field(ui, focus);
     }
+    route_gamepad_nav(ui);
 }
 
 typedef struct UiPaint {
@@ -582,14 +756,14 @@ static void append_batch(UiPaint *paint, SuHudBatch batch, SuUiRect clip) {
     paint->batches[paint->count++] = batch;
 }
 
-static void quad(UiPaint *paint, SuUiRect r, SuUiRect clip, SuRenderHandle texture, uint32_t rgba) {
+static void quad(UiPaint *paint, SuUiRect r, SuUiRect clip, SuRenderHandle texture, const float *uv_rect, uint32_t rgba) {
     if ((rgba >> 24u) == 0u || r.width <= 0.0f || r.height <= 0.0f) {
         return;
     }
     uint32_t first = paint->hud->count;
     float d = paint->density;
     if (texture != 0u) {
-        su_hud_sprite(paint->hud, r.x * d, r.y * d, r.width * d, r.height * d, NULL, rgba);
+        su_hud_sprite(paint->hud, r.x * d, r.y * d, r.width * d, r.height * d, uv_rect, rgba);
     } else {
         su_hud_rect(paint->hud, r.x * d, r.y * d, r.width * d, r.height * d, rgba);
     }
@@ -611,18 +785,18 @@ static void paint_item(const SuUi *ui, UiPaint *paint, const UiItem *item) {
     if (visible.width <= 0.0f || visible.height <= 0.0f) {
         return;
     }
-    quad(paint, r, clip, node->texture, node->rgba);
+    quad(paint, r, clip, node->texture, item->has_uv ? item->uv_rect : NULL, node->rgba);
     float b = fminf(node->border, fminf(r.width, r.height) * 0.5f);
     if (b > 0.0f) {
-        quad(paint, (SuUiRect){r.x, r.y, r.width, b}, clip, 0u, node->border_rgba);
-        quad(paint, (SuUiRect){r.x, r.y + r.height - b, r.width, b}, clip, 0u, node->border_rgba);
-        quad(paint, (SuUiRect){r.x, r.y + b, b, r.height - 2.0f * b}, clip, 0u, node->border_rgba);
-        quad(paint, (SuUiRect){r.x + r.width - b, r.y + b, b, r.height - 2.0f * b}, clip, 0u, node->border_rgba);
+        quad(paint, (SuUiRect){r.x, r.y, r.width, b}, clip, 0u, NULL, node->border_rgba);
+        quad(paint, (SuUiRect){r.x, r.y + r.height - b, r.width, b}, clip, 0u, NULL, node->border_rgba);
+        quad(paint, (SuUiRect){r.x, r.y + b, b, r.height - 2.0f * b}, clip, 0u, NULL, node->border_rgba);
+        quad(paint, (SuUiRect){r.x + r.width - b, r.y + b, b, r.height - 2.0f * b}, clip, 0u, NULL, node->border_rgba);
     }
     if (node->kind == SU_UI_SLIDER) {
         float thumb = fminf(r.width, 8.0f);
         float x = r.x + (r.width - thumb) * clamp_value(*node->value, 1.0f);
-        quad(paint, (SuUiRect){x, r.y, thumb, r.height}, clip, 0u, node->border_rgba);
+        quad(paint, (SuUiRect){x, r.y, thumb, r.height}, clip, 0u, NULL, node->border_rgba);
     }
     const bool field = node->kind == SU_UI_TEXT_INPUT;
     const char *text = field ? node->edit : node->label;
@@ -637,14 +811,14 @@ static void paint_item(const SuUi *ui, UiPaint *paint, const UiItem *item) {
         x -= fmaxf(0.0f, caret - fmaxf(0.0f, r.width - 2.0f * pad - 1.0f));
     }
     if (focused && ui->select_all) {
-        quad(paint, visible, visible, 0u, UINT32_C(0x80604020));
+        quad(paint, visible, visible, 0u, NULL, UINT32_C(0x80604020));
     }
     SuHudBatch batch = su_hud_font_draw(paint->hud, ui->frame.font, ui->frame.font_texture, x, y,
                                        text_style(ui, node), text);
     append_batch(paint, batch, visible);
     if (focused) {
         float height = ui->frame.font->line_height * (node->text_size / (float)ui->frame.font->baked_px);
-        quad(paint, (SuUiRect){x + caret, y, 1.0f, height}, visible, 0u, node->text_rgba);
+        quad(paint, (SuUiRect){x + caret, y, 1.0f, height}, visible, 0u, NULL, node->text_rgba);
     }
 }
 
@@ -710,6 +884,17 @@ uint32_t su_ui_end(SuUi *ui, SuHud *hud, SuHudBatch *batches, uint32_t capacity,
                 paint_item(ui, &paint, &ui->items[i]);
             }
         }
+        if (layer == 0u && ui->line_count > 0u && !paint.overflow && hud->dropped == dropped) {
+            SuUiRect viewport = {0.0f, 0.0f, (float)ui->frame.pixel_width / ui->frame.pixel_density,
+                                             (float)ui->frame.pixel_height / ui->frame.pixel_density};
+            float d = paint.density;
+            uint32_t line_first = hud->count;
+            for (uint32_t li = 0u; li < ui->line_count && hud->dropped == dropped; ++li) {
+                const UiLine *ln = &ui->lines[li];
+                su_hud_line(hud, ln->x0 * d, ln->y0 * d, ln->x1 * d, ln->y1 * d, ln->thickness * d, ln->rgba);
+            }
+            append_batch(&paint, su_hud_batch(0u, line_first, hud), viewport);
+        }
     }
     if (paint.overflow || hud->dropped != dropped) {
         hud->count = first_vertex;
@@ -734,4 +919,16 @@ uint32_t su_ui_result(const SuUi *ui, uint32_t id, SuUiResult *out) {
 
 uint32_t su_ui_text_focus(const SuUi *ui) {
     return ui != NULL ? ui->focus : 0u;
+}
+
+uint32_t su_ui_nav_focus(const SuUi *ui) {
+    return ui != NULL ? ui->nav_focus : 0u;
+}
+
+uint32_t su_ui_set_nav_focus(SuUi *ui, uint32_t id) {
+    if (ui == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    ui->nav_focus = id;
+    return SU_OK;
 }
