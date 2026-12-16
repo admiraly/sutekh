@@ -84,8 +84,13 @@ add_test(NAME world_acct COMMAND test_world_acct)
 endif() # SUTEKH_BUILD_TESTS
 # ---- END M3-08a exact accounting ----
 
-add_library(su_ir STATIC src/ir/su_sha256.c src/ir/su_json.c src/ir/su_lir.c)
+add_library(su_util STATIC src/ir/su_sha256.c src/ir/su_json.c)
+target_include_directories(su_util PUBLIC "${SUTEKH_CONTRACT_INCLUDE}" PRIVATE src)
+sutekh_apply_warnings(su_util)
+
+add_library(su_ir STATIC src/ir/su_lir.c)
 target_include_directories(su_ir PUBLIC src "${SUTEKH_CONTRACT_INCLUDE}")
+target_link_libraries(su_ir PUBLIC su_util)
 sutekh_apply_warnings(su_ir)
 
 if(SUTEKH_BUILD_TESTS)

@@ -8,7 +8,7 @@
 # su_window the SDL3 headers): check with if(TARGET Sutekh::render).
 set(_sutekh_public_libraries
     host su_host                      # include/sutekh/host.h, clock.h, replay.h (static library)
-    ir su_ir                          # include/sutekh/json.h, sha256.h, ir.h (strict JSON & SHA-256)
+    ir su_util                        # include/sutekh/json.h, sha256.h (strict JSON & SHA-256, no internal src/)
     nav2d su_nav2d                    # nav2d.h (registered host profile)
     host_shared sutekh_host           # the same API as a shared library (defines SUTEKH_HOST_DLL for its users)
     input su_input                    # input.h
