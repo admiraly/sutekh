@@ -446,6 +446,7 @@ SU_RENDER_API const uint8_t *su_font_glyph(char c);
 
 SU_RENDER_API void su_hud_begin(SuHud *h, SuHudVertex *storage, uint32_t cap, uint32_t width, uint32_t height);
 SU_RENDER_API void su_hud_rect(SuHud *h, float x, float y, float w, float hgt, uint32_t rgba);
+SU_RENDER_API void su_hud_line(SuHud *h, float x0, float y0, float x1, float y1, float thickness, uint32_t rgba);
 /* Draws text (newlines start a new line) and returns the width of the widest line in pixels. */
 SU_RENDER_API float su_hud_text(SuHud *h, float x, float y, float scale, uint32_t rgba, const char *text);
 SU_RENDER_API float su_hud_textf(SuHud *h, float x, float y, float scale, uint32_t rgba, const char *fmt, ...);
