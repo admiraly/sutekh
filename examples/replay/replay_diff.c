@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
     }
     SuReplay *left = open_recording(argv[1]);
     SuReplay *right = open_recording(argv[2]);
-    SuReplayComparison comparison;
+    SuReplayComparison comparison = {0};
     uint32_t status = left && right ? su_replay_compare_checkpoints(left, right, &comparison) : SU_E_IO;
     su_replay_close(left);
     su_replay_close(right);
