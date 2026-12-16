@@ -136,3 +136,12 @@ separate rights; see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
 Read [NOTICE.md](NOTICE.md) for attribution, historical licensing decisions,
 third-party notices, and trademark boundaries. Contributors retain copyright
 under the explicitly accepted [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+To compare two SUREPLAY recordings from the same world identity, build the
+`sutekh_replay_diff` target with examples enabled and run
+`build/sutekh_replay_diff left.sureplay right.sureplay`. It reports the first
+different shared checkpoint and exits 1, or reports how many checkpoints
+matched and exits 0. Invalid files, incompatible identities, or recordings
+with no shared checkpoints exit 2. Record per-tick digests to identify the
+exact first differing tick. This comparison reads recorded evidence without
+re-simulating it.

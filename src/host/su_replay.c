@@ -2,7 +2,7 @@
  * playback with keyframe seeking. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
-#include "sutekh/replay.h"
+#include "host/su_replay_compare.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -765,24 +765,62 @@ static const Span *find_span(const Span *s, uint32_t n, uint64_t tick) {
     return NULL;
 }
 
+static const uint8_t *recorded_digest_at(const SuReplay *r, uint64_t tick, uint8_t keyframe_digest[32]) {
+    const Span *span = find_span(r->keyframes, r->info.keyframe_count, tick);
+    if (span != NULL) {
+        sha(r->bytes + span->off, span->len, keyframe_digest);
+        return keyframe_digest;
+    }
+    span = find_span(r->digests, r->info.digest_count, tick);
+    if (span != NULL) return r->bytes + span->off;
+    return tick == r->info.end_tick ? r->info.final_digest : NULL;
+}
+
+uint32_t su_replay_compare_checkpoints(const SuReplay *left, const SuReplay *right, SuReplayComparison *out) {
+    if (left == NULL || right == NULL || out == NULL) return SU_E_INVALID_ARGUMENT;
+    *out = (SuReplayComparison){0};
+    if (memcmp(left->info.identity, right->info.identity, 32u) != 0) return SU_E_SCHEMA_MISMATCH;
+    uint32_t keyframe = 0, digest = 0;
+    while (keyframe < left->info.keyframe_count || digest < left->info.digest_count) {
+        uint64_t tick;
+        if (digest == left->info.digest_count ||
+            (keyframe < left->info.keyframe_count && left->keyframes[keyframe].tick < left->digests[digest].tick)) {
+            tick = left->keyframes[keyframe++].tick;
+        } else {
+            tick = left->digests[digest++].tick;
+        }
+        if (tick == left->info.end_tick) break;
+        uint8_t right_scratch[32], left_scratch[32];
+        const uint8_t *right_digest = tick == right->info.end_tick
+            ? right->info.final_digest : recorded_digest_at(right, tick, right_scratch);
+        if (right_digest == NULL) continue;
+        ++out->comparable_checkpoints;
+        if (memcmp(recorded_digest_at(left, tick, left_scratch), right_digest, 32u) != 0) {
+            out->first_difference = tick;
+            out->different = 1;
+            return SU_OK;
+        }
+    }
+    uint8_t scratch[32];
+    const uint8_t *final = left->info.end_tick == right->info.end_tick
+        ? right->info.final_digest : recorded_digest_at(right, left->info.end_tick, scratch);
+    if (final != NULL) {
+        ++out->comparable_checkpoints;
+        if (memcmp(left->info.final_digest, final, 32u) != 0) {
+            out->first_difference = left->info.end_tick;
+            out->different = 1;
+        }
+    }
+    return SU_OK;
+}
+
 /* Compares w's state at tick t with the replay's record for t, if there is one. */
 static uint32_t verify_at(const SuReplay *r, const SuHostWorld *w, uint64_t t, SuHostError *err) {
-    const uint8_t *want = NULL;
     uint8_t kd[32];
     uint8_t have[32];
-    const Span *s;
+    const uint8_t *want = recorded_digest_at(r, t, kd);
+    if (want == NULL) return SU_OK;
     uint32_t st;
-    if ((s = find_span(r->keyframes, r->info.keyframe_count, t)) != NULL) {
-        sha(r->bytes + s->off, s->len, kd);
-        want = kd;
-    } else if ((s = find_span(r->digests, r->info.digest_count, t)) != NULL) {
-        want = r->bytes + s->off;
-    } else if (t == r->info.end_tick) {
-        want = r->info.final_digest;
-    }
-    if (want == NULL) {
-        return SU_OK;
-    }
     st = su_host_digest(w, have);
     if (st != SU_OK) {
         return set_err(err, st, UINT32_MAX, t, "digest of tick %llu could not be computed", (unsigned long long)t);

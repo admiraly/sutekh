@@ -711,6 +711,13 @@ add_library(su_nav2d STATIC profiles/nav2d/nav2d.c)
 target_include_directories(su_nav2d PUBLIC "${SUTEKH_CONTRACT_INCLUDE}")
 target_link_libraries(su_nav2d PUBLIC su_host)
 sutekh_apply_warnings(su_nav2d)
+if(SUTEKH_BUILD_EXAMPLES OR SUTEKH_BUILD_TESTS)
+    add_executable(sutekh_replay_diff examples/replay/replay_diff.c)
+    target_include_directories(sutekh_replay_diff PRIVATE src)
+    target_link_libraries(sutekh_replay_diff PRIVATE su_host)
+    sutekh_apply_warnings(sutekh_replay_diff)
+endif()
+
 if(SUTEKH_BUILD_TESTS)
     add_executable(test_nav2d tests/nav2d/test_nav2d.c)
     target_link_libraries(test_nav2d PRIVATE su_nav2d su_platform)
@@ -803,6 +810,10 @@ add_test(NAME host_replay_record COMMAND test_replay record "${CMAKE_CURRENT_BIN
 add_test(NAME host_replay_verify_dll COMMAND test_replay_dll verify "${CMAKE_CURRENT_BINARY_DIR}/host_replay.bin"
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(host_replay_verify_dll PROPERTIES DEPENDS host_replay_record)
+add_test(NAME host_replay_diff COMMAND sutekh_replay_diff
+    "${CMAKE_CURRENT_BINARY_DIR}/host_replay.bin" "${CMAKE_CURRENT_BINARY_DIR}/host_replay.bin")
+set_tests_properties(host_replay_diff PROPERTIES DEPENDS host_replay_record)
+
 # Issue 144: schedules of up to 64 systems and declared world schemas (static library and DLL), and the
 # first-release API on worlds without a declared schema (pinned to the values before the change).
 add_executable(test_host_schedule tests/host/test_host_schedule.c)
