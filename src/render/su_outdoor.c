@@ -769,7 +769,7 @@ static int make_pipe(SuOutdoor *o, const PipeDef *d, VkPipeline *out) {
     me[1].offset = 4;
     me[1].size = 4;
     fs_const[0] = (uint32_t)d->cutout;
-    fs_const[1] = d->coverage || (o->samples > 1u && d->fs.words == su_outdoor_mesh_frag && !d->cutout);
+    fs_const[1] = d->coverage || ((uint32_t)o->samples > 1u && d->fs.words == su_outdoor_mesh_frag && !d->cutout);
     sf.mapEntryCount = 2;
     sf.pMapEntries = me;
     sf.dataSize = sizeof fs_const;
