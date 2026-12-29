@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Eyes adapting: the picture's middle brightness decides the exposure, a little at a time.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LIGHT_WRITE
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(set = 1, binding = 10) uniform sampler2D t_a;
+layout(push_constant) uniform Push { float dt; float key; uint reset; } pc;
+void main() {
+    float sum = 0.0, wt = 0.0;
+    for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) {
+        vec2 uv = (vec2(x, y) + 0.5) / vec2(32.0, 18.0);
+        float l = dot(textureLod(t_a, uv, 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float w = 1.0 - 0.6 * distance(uv, vec2(0.5, 0.55));
+        // very bright and very dark parts count less, so a sun or a black doorway does not swing the picture
+        sum += clamp(log2(max(l, 1e-5)), -11.0, 6.0) * w; wt += w;
+    }
+    float m = sum / wt;
+    float now = pc.reset != 0u ? m : mix(L.meter.y, m, 1.0 - exp(-pc.dt * (m > L.meter.y ? 2.6 : 1.1)));
+    L.meter = vec4(m, now, 0.0, 0.0);
+    // nights stay darker than days: only part of the difference is evened out
+    float ev = now * 0.80 - 0.05;
+    L.direct.w = pc.key / exp2(ev) * g.fwd.w;
+}

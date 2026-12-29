@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Chooses what each view draws: throws out instances outside the view or too small to see, picks the level of detail
+// and appends to that draw's list. One run per view (camera, then each shadow map that is redrawn).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+struct Mesh { vec4 sphere; vec4 lod_size; uvec4 first_draw[3]; uvec4 draw_count; uint lods; uint flags; float min_size; float shadow_min; };
+struct Cmd { uint index_count; uint instance_count; uint first_index; int vertex_offset; uint first_instance; };
+layout(set = 1, binding = 0, std430) readonly buffer Meshes { Mesh meshes[]; };
+layout(set = 1, binding = 1, std430) buffer Cmds { Cmd cmds[]; };
+layout(set = 1, binding = 2, std430) writeonly buffer Out { uint o_visible[]; };
+layout(push_constant) uniform Push {
+    vec4 plane[5];
+    uint count;       // instances
+    uint first_cmd;   // this view's draws
+    uint shadow;      // 1: a shadow view
+    float bias;       // multiplies the size used for choosing detail
+} pc;
+#define INST_NO_SHADOW 1u
+#define INST_HIDDEN 2u
+void emit(Mesh m, uint lod, uint id, uint from, uint to) {
+    for (uint c = from; c < to; c++) {
+        uint n = (m.draw_count[lod] >> (c * 8u)) & 255u;
+        for (uint d = 0u; d < n; d++) {
+            uint k = m.first_draw[c][lod] + d;
+            uint at = atomicAdd(cmds[pc.first_cmd + k].instance_count, 1u);
+            o_visible[cmds[pc.first_cmd + k].first_instance + at] = id | (k << 20);
+        }
+    }
+}
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.count) return;
+    Inst i = insts[id];
+    if ((i.flags & INST_HIDDEN) != 0u || (pc.shadow != 0u && (i.flags & INST_NO_SHADOW) != 0u)) return;
+    Mesh m = meshes[i.mesh];
+    vec3 c = i.pos - g.cam.xyz + rotate(i.rot, m.sphere.xyz * i.scale);
+    float r = m.sphere.w * i.scale;
+    for (int k = 0; k < 5; k++) if (dot(pc.plane[k].xyz, c) + pc.plane[k].w < -r) return;
+    float size = r * g.view.z / max(length(c), 1e-3);
+    if (size < (pc.shadow != 0u ? m.shadow_min : m.min_size)) return;
+    uint lod = 0u;
+    if (pc.shadow != 0u) {
+        size *= pc.bias;
+        while (lod + 1u < m.lods && size < m.lod_size[lod + 1u] * 1.05) lod++;
+        emit(m, lod, id, 0u, 2u);
+        // the shadow of leaves is a pattern of light spots either way: larger, fewer cards do
+        emit(m, m.lods > 2u && lod + 2u < m.lods ? m.lods - 2u : lod, id, 2u, 3u);
+        return;
+    }
+    while (lod + 1u < m.lods && size < m.lod_size[lod + 1u]) lod++;
+    emit(m, lod, id, 0u, 3u);
+    // near a switch both versions are drawn, each with part of the pixels
+    if (lod + 1u < m.lods && size < m.lod_size[lod + 1u] * 1.12) emit(m, lod + 1u, id, 0u, 3u);
+}
