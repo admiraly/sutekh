@@ -280,7 +280,8 @@ if(NOT SUTEKH_VULKAN_INCLUDE STREQUAL "")
         target_include_directories(sutekh_vulkan_headers SYSTEM INTERFACE "${SUTEKH_VULKAN_INCLUDE}")
         add_library(Sutekh::vulkan_headers ALIAS sutekh_vulkan_headers)
     endif()
-    add_library(su_render STATIC src/render/su_render_vk.c src/render/su_render_res.c src/render/su_render_scene.c src/render/su_render_flame.c src/render/su_render_particles.c)
+    add_library(su_render STATIC src/render/su_render_vk.c src/render/su_render_res.c src/render/su_render_scene.c src/render/su_render_flame.c src/render/su_render_particles.c
+        src/render/su_outdoor.c src/render/su_outdoor_frame.c)
     target_include_directories(su_render PUBLIC "${SUTEKH_CONTRACT_INCLUDE}" PRIVATE src "${SUTEKH_VULKAN_INCLUDE}")
     target_link_libraries(su_render PUBLIC su_render_util su_asset PRIVATE su_ir ${CMAKE_DL_LIBS})
     sutekh_apply_warnings(su_render)
@@ -291,6 +292,13 @@ if(NOT SUTEKH_VULKAN_INCLUDE STREQUAL "")
     sutekh_apply_warnings(test_render_offscreen)
     add_test(NAME render_offscreen COMMAND test_render_offscreen "${CMAKE_CURRENT_BINARY_DIR}/render_offscreen.ppm")
     set_tests_properties(render_offscreen PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Outdoor scenes (sutekh/outdoor.h): ground, sea, models, figures; skipped (77) without a capable device.
+    add_executable(test_render_outdoor tests/render/test_render_outdoor.c)
+    target_link_libraries(test_render_outdoor PRIVATE su_render su_asset)
+    sutekh_apply_warnings(test_render_outdoor)
+    add_test(NAME render_outdoor COMMAND test_render_outdoor "${CMAKE_CURRENT_BINARY_DIR}/render_outdoor.ppm")
+    set_tests_properties(render_outdoor PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(test_render_sprite_2d tests/render/test_render_sprite_2d.c)
     target_link_libraries(test_render_sprite_2d PRIVATE su_render)

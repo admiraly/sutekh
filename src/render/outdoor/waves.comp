@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// The sea's shape: three square, tiling patches of waves (long swell, chop, ripples), each the sum of a few dozen
+// travelling waves whose lengths fit the tile. Summing them directly is cheap at this size and the same few numbers
+// can be evaluated on the CPU for anything that floats.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0, std430) readonly buffer WaveList { vec4 waves[]; }; // kx, kz, amplitude, angular speed; then phase
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2DArray o_disp;
+layout(set = 1, binding = 7, rgba16f) uniform writeonly image2DArray o_slope;
+layout(push_constant) uniform Push { uint size; uint per_layer; float choppy; } pc;
+void main() {
+    uvec3 q = gl_GlobalInvocationID;
+    if (q.x >= pc.size || q.y >= pc.size) return;
+    float len = g.wave_len[q.z];
+    vec2 x = (vec2(q.xy) + 0.5) / float(pc.size) * len;
+    float t = g.view.w;
+    vec3 d = vec3(0.0);
+    vec2 s = vec2(0.0);
+    vec3 j = vec3(0.0); // dxx, dzz, dxz of the sideways push
+    for (uint i = 0u; i < pc.per_layer; i++) {
+        vec4 w = waves[(q.z * pc.per_layer + i) * 2u];
+        float ph = waves[(q.z * pc.per_layer + i) * 2u + 1u].x;
+        float a = dot(w.xy, x) - w.w * t + ph;
+        float sn = sin(a) * w.z, cs = cos(a) * w.z;
+        float k = max(length(w.xy), 1e-4);
+        vec2 dir = w.xy / k;
+        d.y += cs;
+        d.xz -= dir * sn * pc.choppy;
+        s -= w.xy * sn;
+        j -= vec3(dir.x * w.x, dir.y * w.y, dir.x * w.y) * cs * pc.choppy;
+    }
+    float jac = (1.0 + j.x) * (1.0 + j.y) - j.z * j.z;
+    imageStore(o_disp, ivec3(q), vec4(d, sat(1.0 - jac)));
+    imageStore(o_slope, ivec3(q), vec4(s, s * s));
+}

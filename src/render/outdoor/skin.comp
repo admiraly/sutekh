@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Bends a character's vertices with its bones once; every view then draws the result as an ordinary mesh.
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 1, binding = 0, std430) buffer Vertices { uint vb[]; };        // 8 words per vertex
+layout(set = 1, binding = 1, std430) readonly buffer Weights { uvec2 weights[]; };
+layout(set = 1, binding = 2, std430) readonly buffer Bones { vec4 bones[]; }; // 3 rows per bone
+layout(push_constant) uniform Push { uint src; uint dst; uint count; uint bone; uint first_weight; } pc;
+vec3 snorm3(uint v) { return clamp(vec3(ivec3(int(v << 22) >> 22, int(v << 12) >> 22, int(v << 2) >> 22)) / 511.0, -1.0, 1.0); }
+uint pack3(vec3 v, uint keep) { ivec3 q = ivec3(round(clamp(v, -1.0, 1.0) * 511.0)); return (uint(q.x) & 1023u) | ((uint(q.y) & 1023u) << 10) | ((uint(q.z) & 1023u) << 20) | (keep & 0xC0000000u); }
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    uint s = (pc.src + i) * 8u, d = (pc.dst + i) * 8u;
+    vec3 p = vec3(uintBitsToFloat(vb[s]), uintBitsToFloat(vb[s + 1u]), uintBitsToFloat(vb[s + 2u]));
+    uvec2 w = weights[pc.first_weight + i];
+    vec4 wt = unpackUnorm4x8(w.y);
+    wt /= max(wt.x + wt.y + wt.z + wt.w, 1e-4);
+    vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        if (wt[k] <= 0.0) continue;
+        uint b = pc.bone + ((w.x >> (k * 8)) & 255u) * 3u;
+        r0 += bones[b] * wt[k]; r1 += bones[b + 1u] * wt[k]; r2 += bones[b + 2u] * wt[k];
+    }
+    vec3 q = vec3(dot(r0, vec4(p, 1.0)), dot(r1, vec4(p, 1.0)), dot(r2, vec4(p, 1.0)));
+    vec3 n = snorm3(vb[s + 3u]), t = snorm3(vb[s + 4u]);
+    vb[d] = floatBitsToUint(q.x); vb[d + 1u] = floatBitsToUint(q.y); vb[d + 2u] = floatBitsToUint(q.z);
+    vb[d + 3u] = pack3(normalize(vec3(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n))), vb[s + 3u]);
+    vb[d + 4u] = pack3(normalize(vec3(dot(r0.xyz, t), dot(r1.xyz, t), dot(r2.xyz, t)) + vec3(1e-6)), vb[s + 4u]);
+    vb[d + 5u] = vb[s + 5u]; vb[d + 6u] = vb[s + 6u]; vb[d + 7u] = vb[s + 7u];
+}
