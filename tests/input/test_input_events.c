@@ -222,7 +222,7 @@ static void test_apply(void) {
         CHECK(p0.pointer_inside == 0u && p0.pointer_x == 320 && p0.pointer_y == -12 &&
               (p0.flags & SU_INPUT_FLAG_POINTER_VALID) != 0u && p0.mouse_ns == 620u);
     }
-    CHECK(SU_INPUT_API_VERSION == 4u);
+    CHECK(SU_INPUT_API_VERSION == 5u);
 }
 
 /* ---- cross-platform identity ---- */

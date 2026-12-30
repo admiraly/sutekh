@@ -218,6 +218,70 @@ static void test_keys_mouse(void) {
     CHECK(su_window_sdl3_translate(NULL, &e, 0, g_out, NULL) == 0u);
 }
 
+static SDL_Event finger(Uint32 type, SDL_FingerID id, float x, float y) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = type;
+    e.tfinger.fingerID = id;
+    e.tfinger.x = x;
+    e.tfinger.y = y;
+    return e;
+}
+
+static void test_fingers(void) {
+    SDL_Event e;
+    SuInputState st;
+    uint32_t i;
+    memset(&g_t, 0, sizeof g_t);
+    g_t.window_width = 2400;
+    g_t.window_height = 1080;
+    /* window coordinates, and the number stays the finger's while it is down */
+    e = finger(SDL_EVENT_FINGER_DOWN, 71u, 0.25f, 0.5f);
+    CHECK(tr(&e) == 1u && g_out[0].type == SU_INPUT_EV_TOUCH && g_out[0].device == 0u &&
+          g_out[0].code == SU_INPUT_TOUCH_DOWN && g_out[0].x == 600 && g_out[0].y == 540 && g_out[0].time_ns == 42u);
+    e = finger(SDL_EVENT_FINGER_DOWN, 9u, 1.0f, 0.0f);
+    CHECK(tr(&e) == 1u && g_out[0].device == 1u && g_out[0].x == 2400 && g_out[0].y == 0);
+    e = finger(SDL_EVENT_FINGER_MOTION, 71u, 0.5f, 0.5f);
+    CHECK(tr(&e) == 1u && g_out[0].device == 0u && g_out[0].code == SU_INPUT_TOUCH_MOVE && g_out[0].x == 1200);
+    e = finger(SDL_EVENT_FINGER_UP, 71u, 0.5f, 0.25f);
+    CHECK(tr(&e) == 1u && g_out[0].device == 0u && g_out[0].code == SU_INPUT_TOUCH_UP && g_out[0].y == 270);
+    CHECK(tr(&e) == 0u); /* already up */
+    e = finger(SDL_EVENT_FINGER_MOTION, 71u, 0.1f, 0.1f);
+    CHECK(tr(&e) == 0u); /* never went down */
+    e = finger(SDL_EVENT_FINGER_DOWN, 72u, 0.0f, 0.0f);
+    CHECK(tr(&e) == 1u && g_out[0].device == 0u); /* the free number */
+    e = finger(SDL_EVENT_FINGER_CANCELED, 9u, 0.0f, 0.0f);
+    CHECK(tr(&e) == 1u && g_out[0].device == 1u && g_out[0].code == SU_INPUT_TOUCH_CANCEL);
+    /* ten fingers, not eleven; id 0 is no finger */
+    memset(&g_t, 0, sizeof g_t);
+    for (i = 0; i < SU_INPUT_MAX_TOUCHES; i++) {
+        e = finger(SDL_EVENT_FINGER_DOWN, 100u + i, 0.0f, 0.0f);
+        CHECK(tr(&e) == 1u && g_out[0].device == i);
+    }
+    e = finger(SDL_EVENT_FINGER_DOWN, 200u, 0.0f, 0.0f);
+    CHECK(tr(&e) == 0u);
+    e = finger(SDL_EVENT_FINGER_DOWN, 0u, 0.0f, 0.0f);
+    CHECK(tr(&e) == 0u);
+    /* losing the focus frees every number and cancels what the state holds */
+    memset(&g_t, 0, sizeof g_t);
+    g_t.window_width = g_t.window_height = 100;
+    memset(&st, 0, sizeof st);
+    e = finger(SDL_EVENT_FINGER_DOWN, 5u, 0.5f, 0.5f);
+    CHECK(tr(&e) == 1u && su_input_state_apply(&st, &g_out[0]) == SU_OK);
+    CHECK((st.touches[0].flags & SU_TOUCH_DOWN) != 0u && st.touches[0].x == 50);
+    memset(&e, 0, sizeof e);
+    e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    CHECK(tr(&e) == 1u && su_input_state_apply(&st, &g_out[0]) == SU_OK);
+    CHECK((st.touches[0].flags & SU_TOUCH_DOWN) == 0u && (st.touches[0].flags & SU_TOUCH_CANCELED) != 0u);
+    e = finger(SDL_EVENT_FINGER_UP, 5u, 0.5f, 0.5f);
+    CHECK(tr(&e) == 0u);
+    /* a mouse that SDL makes out of a finger points but does not turn a camera */
+    memset(&g_t, 0, sizeof g_t);
+    e = mmove_abs(3.0f, 4.0f, 3.0f, 4.0f);
+    e.motion.which = SDL_TOUCH_MOUSEID;
+    CHECK(tr(&e) == 1u && g_out[0].type == SU_INPUT_EV_MOUSE_POS);
+}
+
 static void test_pads(void) {
     SDL_Event e;
     uint32_t slot = 0;
@@ -435,6 +499,7 @@ static void test_missing_backend(void) {
 
 int main(void) {
     test_keys_mouse();
+    test_fingers();
     test_pads();
     test_record_identity();
     test_text();

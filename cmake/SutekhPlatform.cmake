@@ -33,6 +33,10 @@ if(WIN32)
 else()
     set(SUTEKH_PYTHON python3 CACHE STRING "Interpreter for Sutekh's Python tests and generators")
 endif()
+# Android 10: the first with C11 timespec_get, Vulkan 1.1 on every 64-bit device and app-private storage only.
+if(ANDROID AND ANDROID_PLATFORM_LEVEL LESS 29)
+    message(FATAL_ERROR "Sutekh needs Android API 29 or later: configure with -DANDROID_PLATFORM=android-29")
+endif()
 # Exported to a consumer that includes Sutekh with add_subdirectory (cache variables are global): SUTEKH_PYTHON
 # above, and SUTEKH_VULKAN_INCLUDE_DIR / target Sutekh::vulkan_headers (cmake/SutekhPresentation.cmake).
 

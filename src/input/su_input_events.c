@@ -77,6 +77,61 @@ static uint8_t clamp8(int32_t v) {
     return (uint8_t)(v > 255 ? 255 : (v < 0 ? 0 : v));
 }
 
+/* An entry for a new contact: a free one, else one whose end has not been sampled yet, oldest first. */
+static SuInputTouch *new_touch(SuInputState *s) {
+    SuInputTouch *old = NULL;
+    uint32_t i;
+    for (i = 0; i < SU_INPUT_MAX_TOUCHES; i++) {
+        SuInputTouch *t = &s->touches[i];
+        if (t->id == 0u) {
+            return t;
+        }
+        if ((t->flags & SU_TOUCH_DOWN) == 0u && (old == NULL || t->changed_ns < old->changed_ns)) {
+            old = t;
+        }
+    }
+    return old;
+}
+
+static uint32_t apply_touch(SuInputState *s, const SuInputEvent *e) {
+    SuInputTouch *t = NULL;
+    uint32_t i;
+    if (e->device >= SU_INPUT_MAX_TOUCHES || e->code > SU_INPUT_TOUCH_CANCEL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    for (i = 0; i < SU_INPUT_MAX_TOUCHES; i++) {
+        if (s->touches[i].id != 0u && s->touches[i].finger == e->device && (s->touches[i].flags & SU_TOUCH_DOWN) != 0u) {
+            t = &s->touches[i];
+        }
+    }
+    if (e->code == SU_INPUT_TOUCH_DOWN) {
+        if (t != NULL) { /* its end was never reported */
+            t->flags = (t->flags & ~SU_TOUCH_DOWN) | SU_TOUCH_ENDED | SU_TOUCH_CANCELED;
+            t->changed_ns = e->time_ns;
+        }
+        t = new_touch(s);
+        if (t == NULL) {
+            return SU_OK; /* cannot happen with at most SU_INPUT_MAX_TOUCHES fingers */
+        }
+        memset(t, 0, sizeof *t);
+        s->touch_serial = s->touch_serial == UINT32_MAX ? 1u : s->touch_serial + 1u;
+        t->id = s->touch_serial;
+        t->finger = e->device;
+        t->flags = SU_TOUCH_DOWN | SU_TOUCH_BEGAN;
+        t->start_x = e->x;
+        t->start_y = e->y;
+        t->start_ns = e->time_ns;
+    } else if (t == NULL) {
+        return SU_OK;
+    } else if (e->code != SU_INPUT_TOUCH_MOVE) {
+        t->flags = (t->flags & ~SU_TOUCH_DOWN) | SU_TOUCH_ENDED | (e->code == SU_INPUT_TOUCH_CANCEL ? SU_TOUCH_CANCELED : 0u);
+    }
+    t->x = e->x;
+    t->y = e->y;
+    t->changed_ns = e->time_ns;
+    return SU_OK;
+}
+
 uint32_t su_input_state_apply(SuInputState *s, const SuInputEvent *e) {
     SuInputPad *p;
     if (s == NULL || e == NULL) {
@@ -122,8 +177,17 @@ uint32_t su_input_state_apply(SuInputState *s, const SuInputEvent *e) {
         s->wheel = sat_add(s->wheel, e->value);
         s->mouse_ns = e->time_ns;
         return SU_OK;
+    case SU_INPUT_EV_TOUCH:
+        return apply_touch(s, e);
     case SU_INPUT_EV_FOCUS:
         if (e->value == 0) {
+            uint32_t i;
+            for (i = 0; i < SU_INPUT_MAX_TOUCHES; i++) {
+                if ((s->touches[i].flags & SU_TOUCH_DOWN) != 0u) {
+                    s->touches[i].flags = (s->touches[i].flags & ~SU_TOUCH_DOWN) | SU_TOUCH_ENDED | SU_TOUCH_CANCELED;
+                    s->touches[i].changed_ns = e->time_ns;
+                }
+            }
             memset(s->keys, 0, sizeof s->keys);
             s->mouse_buttons = 0;
             s->flags |= SU_INPUT_FLAG_FOCUS_LOST;
@@ -176,6 +240,7 @@ uint32_t su_input_state_apply(SuInputState *s, const SuInputEvent *e) {
 }
 
 void su_input_state_take(SuInputState *live, uint64_t now_ns, SuInputState *out) {
+    uint32_t i;
     if (live == NULL || out == NULL) {
         return;
     }
@@ -185,4 +250,11 @@ void su_input_state_take(SuInputState *live, uint64_t now_ns, SuInputState *out)
     live->mouse_dy = 0;
     live->wheel = 0;
     live->flags &= ~SU_INPUT_FLAG_FOCUS_LOST;
+    for (i = 0; i < SU_INPUT_MAX_TOUCHES; i++) {
+        if ((live->touches[i].flags & SU_TOUCH_DOWN) != 0u) {
+            live->touches[i].flags = SU_TOUCH_DOWN;
+        } else {
+            memset(&live->touches[i], 0, sizeof live->touches[i]);
+        }
+    }
 }

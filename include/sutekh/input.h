@@ -19,8 +19,9 @@
  *
  * UI/presentation vs simulation boundary:
  *   Absolute pointer state (pointer_x, pointer_y, pointer_inside, SU_INPUT_FLAG_POINTER_VALID,
- *   SU_INPUT_EV_MOUSE_POS) is presentation/UI input only (hit-testing, menus, cursors, touch-style UI). It is
- *   intentionally NOT a source for SuInputMapper and is NOT part of SuInputRecord (92 bytes), so deterministic
+ *   SU_INPUT_EV_MOUSE_POS) is presentation/UI input only (hit-testing, menus, cursors, touch-style UI), and so are
+ *   touch contacts (touches, SU_INPUT_EV_TOUCH), until on-screen controls (sutekh/touch.h) turn them into a gamepad
+ *   and mouse motion of the same state. It is intentionally NOT a source for SuInputMapper and is NOT part of SuInputRecord (92 bytes), so deterministic
  *   simulation, replays, and network ticks never depend on window size, pixel density, or cursor placement.
  *
  * Axis values are Q16.16 integers in [-SU_INPUT_ONE, SU_INPUT_ONE] (1.0 = 65536), written to u32 columns as
@@ -47,10 +48,11 @@ extern "C" {
 /* su_input is a static library: its functions are never imported from the host DLL. */
 #define SU_INPUT_API
 
-#define SU_INPUT_API_VERSION 4u              /* 4: presentation text and Win32 clipboard API */
+#define SU_INPUT_API_VERSION 5u              /* 5: touch contacts (SuInputState.touches) */
 #define SU_INPUT_ONE 65536              /* Q16.16 full deflection */
 #define SU_INPUT_KEY_COUNT 512u         /* scan code set 1, E0-prefixed keys at 0x100 + code */
 #define SU_INPUT_MAX_PADS 4u
+#define SU_INPUT_MAX_TOUCHES 10u
 #define SU_INPUT_MAX_AXES 16u
 #define SU_INPUT_MAX_BUTTONS 32u
 #define SU_INPUT_MAX_BINDINGS 64u
@@ -212,6 +214,23 @@ typedef struct SuInputPad {
 #define SU_INPUT_FLAG_POINTER_VALID 0x8u   /* pointer_x and pointer_y hold a valid reported position in window
                                               coordinates (UI/presentation input only, not mapped into SuInputRecord) */
 
+/* One finger on the screen. A contact stays in the state until it has been sampled once with SU_TOUCH_ENDED, so a
+ * tap shorter than a frame is seen: it arrives with BEGAN and ENDED together. */
+#define SU_TOUCH_DOWN 0x1u      /* the finger is on the screen */
+#define SU_TOUCH_BEGAN 0x2u     /* it came down since the previous sample */
+#define SU_TOUCH_ENDED 0x4u     /* it left since the previous sample; the entry is gone in the next one */
+#define SU_TOUCH_CANCELED 0x8u  /* with ENDED: the system took the finger away (a gesture, focus lost); do not act on it */
+typedef struct SuInputTouch {
+    uint32_t id;                      /* 0: unused entry; otherwise a new number for every contact */
+    uint32_t flags;                   /* SU_TOUCH_* */
+    uint32_t finger;                  /* SuInputEvent.device of the contact's events */
+    uint32_t reserved;
+    int32_t x, y;                     /* window coordinates, as pointer_x and pointer_y */
+    int32_t start_x, start_y;         /* where it came down */
+    uint64_t start_ns;                /* when it came down (monotonic) */
+    uint64_t changed_ns;              /* last change */
+} SuInputTouch;
+
 typedef struct SuInputState {
     uint64_t sample_ns;               /* monotonic time of the sample */
     uint64_t keys[SU_INPUT_KEY_COUNT / 64u];  /* bit k set: key k is down */
@@ -226,6 +245,8 @@ typedef struct SuInputState {
     int32_t pointer_x, pointer_y;     /* last reported pointer position in window coordinates (pixels at density 1,
                                          +x right, +y down); multiply by pixel_density for framebuffer pixels */
     uint32_t pointer_inside;          /* 1 while the pointer is inside the window client area, 0 outside or unknown */
+    uint32_t touch_serial;            /* id of the newest contact */
+    SuInputTouch touches[SU_INPUT_MAX_TOUCHES]; /* in no particular order; id 0 marks an unused entry */
 } SuInputState;
 
 static inline int su_input_key_down(const SuInputState *s, uint32_t key) {
@@ -401,6 +422,13 @@ SU_INPUT_API uint32_t su_input_record_writes(const SuInputRecord *r, const SuInp
 #define SU_INPUT_EV_FOCUS 8u         /* value: 1 focused; 0 releases every key and button (SU_INPUT_FLAG_FOCUS_LOST) */
 #define SU_INPUT_EV_MOUSE_POS 9u     /* x, y: absolute pointer position in window coordinates; value: 1 inside/moved,
                                         0 pointer left window (UI/presentation input only, never simulation input) */
+#define SU_INPUT_EV_TOUCH 10u        /* device: finger, 0..SU_INPUT_MAX_TOUCHES - 1; code: SU_INPUT_TOUCH_*; x, y: window
+                                        coordinates (UI/presentation input only) */
+
+#define SU_INPUT_TOUCH_DOWN 0u
+#define SU_INPUT_TOUCH_MOVE 1u
+#define SU_INPUT_TOUCH_UP 2u
+#define SU_INPUT_TOUCH_CANCEL 3u
 
 #define SU_INPUT_PAD_AXIS_LX 0u
 #define SU_INPUT_PAD_AXIS_LY 1u
@@ -412,7 +440,7 @@ SU_INPUT_API uint32_t su_input_record_writes(const SuInputRecord *r, const SuInp
 typedef struct SuInputEvent {
     uint32_t type;      /* SU_INPUT_EV_* */
     uint32_t code;
-    uint32_t device;    /* pad slot, 0..SU_INPUT_MAX_PADS - 1, for pad events; else 0 */
+    uint32_t device;    /* pad slot, 0..SU_INPUT_MAX_PADS - 1, for pad events; finger for touch events; else 0 */
     int32_t value;
     int32_t x, y;       /* mouse motion or absolute pointer position */
     uint64_t time_ns;   /* monotonic time of the event (key_ns, mouse_ns, changed_ns) */
@@ -424,13 +452,13 @@ typedef struct SuInputEvent {
 SU_INPUT_API uint32_t su_input_key_from_hid(uint32_t usage);
 
 /* Applies one event to a live state. Mouse motion and wheel are accumulated (saturating at the i32 range). Keys
- * without a set 1 position are ignored (SU_OK). Pad events for a disconnected slot other than CONNECT are
- * ignored. SU_E_INVALID_ARGUMENT for an unknown type, a pad slot >= SU_INPUT_MAX_PADS, or a code that is not
+ * without a set 1 position are ignored (SU_OK). Pad events for a disconnected slot other than CONNECT and touch
+ * events of a finger that is not down are ignored. Losing the focus cancels every touch contact. SU_E_INVALID_ARGUMENT for an unknown type, a pad slot >= SU_INPUT_MAX_PADS, or a code that is not
  * one defined bit or axis; the state is then unchanged. */
 SU_INPUT_API uint32_t su_input_state_apply(SuInputState *live, const SuInputEvent *e);
 
 /* One sample: copies live to out with sample_ns = now_ns, then clears the relative quantities (motion, wheel)
- * and the per-sample flags (SU_INPUT_FLAG_FOCUS_LOST) of live. Absolute pointer state (pointer_x, pointer_y,
+ * and the per-sample flags (SU_INPUT_FLAG_FOCUS_LOST, SU_TOUCH_BEGAN) of live and removes its ended contacts. Absolute pointer state (pointer_x, pointer_y,
  * pointer_inside, SU_INPUT_FLAG_POINTER_VALID) is kept across samples. */
 SU_INPUT_API void su_input_state_take(SuInputState *live, uint64_t now_ns, SuInputState *out);
 

@@ -16,6 +16,9 @@
 #endif
 #include <dlfcn.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/native_window.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,7 +72,22 @@
     X(void, SDL_free, (void *mem))                                                                        \
     X(bool, SDL_PollEvent, (SDL_Event * event))                                                              \
     X(SDL_Gamepad *, SDL_OpenGamepad, (SDL_JoystickID instance_id))                                          \
-    X(void, SDL_CloseGamepad, (SDL_Gamepad * gamepad))
+    X(void, SDL_CloseGamepad, (SDL_Gamepad * gamepad))                                                       \
+    X(bool, SDL_RumbleGamepad, (SDL_Gamepad * gamepad, Uint16 low, Uint16 high, Uint32 duration_ms))         \
+    X(bool, SDL_GetWindowSafeArea, (SDL_Window * window, SDL_Rect * rect))                                   \
+    X(float, SDL_GetWindowDisplayScale, (SDL_Window * window))                                               \
+    X(SDL_DisplayID, SDL_GetDisplayForWindow, (SDL_Window * window))                                         \
+    X(const SDL_DisplayMode *, SDL_GetCurrentDisplayMode, (SDL_DisplayID displayID))                         \
+    X(bool, SDL_ScreenKeyboardShown, (SDL_Window * window))                                                  \
+    X(bool, SDL_SetTextInputArea, (SDL_Window * window, const SDL_Rect *rect, int cursor))                   \
+    X(bool, SDL_DisableScreenSaver, (void))                                                                  \
+    X(bool, SDL_EnableScreenSaver, (void))                                                                   \
+    X(SDL_HapticID *, SDL_GetHaptics, (int *count))                                                          \
+    X(SDL_Haptic *, SDL_OpenHaptic, (SDL_HapticID instance_id))                                              \
+    X(void, SDL_CloseHaptic, (SDL_Haptic * haptic))                                                          \
+    X(bool, SDL_InitHapticRumble, (SDL_Haptic * haptic))                                                     \
+    X(bool, SDL_PlayHapticRumble, (SDL_Haptic * haptic, float strength, Uint32 length))                      \
+    X(bool, SDL_StopHapticRumble, (SDL_Haptic * haptic))
 
 #define X(ret, name, args) typedef ret(SDLCALL *PFN_##name) args;
 SDL_FNS(X)
@@ -102,7 +120,7 @@ typedef struct SavedHint {
     const char *name;
     char *value; /* NULL: the hint was unset */
 } SavedHint;
-static SavedHint g_hints[2];
+static SavedHint g_hints[5];
 
 static void set_hint(uint32_t i, const char *name, const char *value) {
     const char *prev = g_sdl.SDL_GetHint(name);
@@ -163,7 +181,11 @@ static int load_sdl(char *msg) {
 #define SDL_RESOLVE(fname) g_sdl.fname = (PFN_##fname)(void (*)(void))GetProcAddress(g_sdl.lib, #fname)
 #else
     if (name == NULL || name[0] == '\0') {
+#if defined(__ANDROID__)
+        name = "libSDL3.so"; /* from the app's own package, already loaded by SDL's activity */
+#else
         name = "libSDL3.so.0";
+#endif
     }
     g_sdl.lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (g_sdl.lib == NULL) {
@@ -269,6 +291,23 @@ static int32_t round_coord(float v) {
     return (int32_t)d;
 }
 
+/* The number (0..SU_INPUT_MAX_TOUCHES - 1) a finger's events carry while it is down, or UINT32_MAX. */
+static uint32_t finger_slot(SuSdlTranslate *t, SDL_FingerID id, int add) {
+    uint32_t i;
+    for (i = 0; id != 0u && i < SU_INPUT_MAX_TOUCHES; i++) {
+        if (t->finger_id[i] == id) {
+            return i;
+        }
+    }
+    for (i = 0; id != 0u && add && i < SU_INPUT_MAX_TOUCHES; i++) {
+        if (t->finger_id[i] == 0u) {
+            t->finger_id[i] = id;
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
 static void ev_init(SuInputEvent *o, uint32_t type, uint64_t now_ns) {
     memset(o, 0, sizeof *o);
     o->type = type;
@@ -307,7 +346,7 @@ uint32_t su_window_sdl3_translate(SuSdlTranslate *t, const SDL_Event *e, uint64_
                                (e->motion.x < 0.0f || e->motion.y < 0.0f ||
                                 e->motion.x >= (float)t->window_width || e->motion.y >= (float)t->window_height)
                            ? 0 : 1;
-        if (dx != 0 || dy != 0) {
+        if ((dx != 0 || dy != 0) && e->motion.which != SDL_TOUCH_MOUSEID) {
             ev_init(&out[1], SU_INPUT_EV_MOUSE_MOTION, now_ns);
             out[1].x = dx;
             out[1].y = dy;
@@ -355,8 +394,31 @@ uint32_t su_window_sdl3_translate(SuSdlTranslate *t, const SDL_Event *e, uint64_
         out->value = w;
         return 1u;
     }
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        i = finger_slot(t, e->tfinger.fingerID, e->type == SDL_EVENT_FINGER_DOWN);
+        if (i == UINT32_MAX) {
+            return 0u;
+        }
+        ev_init(out, SU_INPUT_EV_TOUCH, now_ns);
+        out->device = i;
+        out->x = round_coord(e->tfinger.x * (float)t->window_width);
+        out->y = round_coord(e->tfinger.y * (float)t->window_height);
+        out->code = e->type == SDL_EVENT_FINGER_DOWN     ? SU_INPUT_TOUCH_DOWN
+                    : e->type == SDL_EVENT_FINGER_MOTION ? SU_INPUT_TOUCH_MOVE
+                    : e->type == SDL_EVENT_FINGER_UP     ? SU_INPUT_TOUCH_UP
+                                                         : SU_INPUT_TOUCH_CANCEL;
+        if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
+            t->finger_id[i] = 0u;
+        }
+        return 1u;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            memset(t->finger_id, 0, sizeof t->finger_id); /* the state cancels its contacts */
+        }
         ev_init(out, SU_INPUT_EV_FOCUS, now_ns);
         out->value = e->type == SDL_EVENT_WINDOW_FOCUS_GAINED ? 1 : 0;
         return 1u;
@@ -442,12 +504,15 @@ struct SuWindow {
     int cursor_hidden;
     int confined;
     int close;
+    int background;           /* between leaving the screen and coming back (Android) */
     bool text_input;
     Uint64 text_start_ns;
     SDL_WindowID window_id;
     uint32_t last_w, last_h;  /* reported by the previous poll */
     SuSdlTranslate tr;
     SDL_Gamepad *pads[SU_INPUT_MAX_PADS];
+    SDL_Haptic *vibrator;
+    int haptics;              /* the haptic subsystem was started */
     SuInputState st;
     char driver[16];
 };
@@ -459,7 +524,9 @@ static uint64_t now_ns(void) {
 }
 
 /* Subsystems this backend starts and stops; SDL_Quit would also stop what another part of the host started. */
-#define OUR_SUBSYSTEMS(w) (SDL_INIT_VIDEO | ((w) != NULL && (w)->gamepads ? SDL_INIT_GAMEPAD : 0u))
+#define OUR_SUBSYSTEMS(w)                                                    \
+    (SDL_INIT_VIDEO | ((w) != NULL && (w)->gamepads ? SDL_INIT_GAMEPAD : 0u) | \
+     ((w) != NULL && (w)->haptics ? SDL_INIT_HAPTIC : 0u))
 
 static uint32_t fail(SuWindow *w, char *msg, const char *fmt, const char *detail) {
     if (msg != NULL) {
@@ -485,7 +552,8 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     const char *drv;
     msg[0] = '\0';
     if (out == NULL || d == NULL || d->struct_size != sizeof *d ||
-        (d->flags & ~(SU_WINDOW_RESIZABLE | SU_WINDOW_FULLSCREEN | SU_WINDOW_NO_GAMEPADS)) != 0u || d->width == 0u ||
+        (d->flags & ~(SU_WINDOW_RESIZABLE | SU_WINDOW_FULLSCREEN | SU_WINDOW_NO_GAMEPADS | SU_WINDOW_LANDSCAPE |
+                      SU_WINDOW_PORTRAIT)) != 0u || d->width == 0u ||
         d->height == 0u || d->width > 16384u || d->height > 16384u) {
         snprintf(msg, 256, "invalid window descriptor");
         return SU_E_INVALID_ARGUMENT;
@@ -500,6 +568,18 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     }
 #if defined(_WIN32)
     set_hint(0, SDL_HINT_VIDEO_DRIVER, "windows");
+#elif defined(__ANDROID__)
+    set_hint(0, SDL_HINT_VIDEO_DRIVER, "android");
+    set_hint(2, SDL_HINT_TOUCH_MOUSE_EVENTS, "0");         /* sutekh/touch.h makes the pointer */
+    set_hint(3, SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");   /* SuWindowEvents.back */
+    {
+        const uint32_t way = d->flags & (SU_WINDOW_LANDSCAPE | SU_WINDOW_PORTRAIT);
+        if (way == SU_WINDOW_LANDSCAPE) {
+            set_hint(4, SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+        } else if (way == SU_WINDOW_PORTRAIT) {
+            set_hint(4, SDL_HINT_ORIENTATIONS, "Portrait PortraitUpsideDown");
+        }
+    }
 #else
     /* Wayland, else X11 (XWayland included); never a console or dummy driver. SDL_VIDEO_DRIVER still wins. */
     set_hint(0, SDL_HINT_VIDEO_DRIVER, "wayland,x11");
@@ -508,6 +588,8 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     if (!g_sdl.SDL_Init(SDL_INIT_VIDEO)) {
 #if defined(_WIN32)
         snprintf(msg, 256, "SDL could not start its Windows video subsystem: %s", g_sdl.SDL_GetError());
+#elif defined(__ANDROID__)
+        snprintf(msg, 256, "SDL could not start its video subsystem: %s", g_sdl.SDL_GetError());
 #else
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
@@ -564,6 +646,16 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     if (w->hwnd == NULL) {
         return fail(w, msg, "SDL reported no HWND for the window%s", NULL);
     }
+#elif defined(__ANDROID__)
+    if (strcmp(w->driver, "android") != 0) {
+        return fail(w, msg, "SDL chose the video driver \"%s\"; Android needs the android driver", w->driver);
+    }
+    w->window_system = SU_RENDER_WINDOW_ANDROID;
+    w->surface = g_sdl.SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    if (w->surface == NULL) {
+        return fail(w, msg, "SDL reported no native window%s", NULL);
+    }
+    ANativeWindow_acquire(w->surface);
 #else
     if (strcmp(w->driver, "wayland") == 0) {
         w->window_system = SU_RENDER_WINDOW_WAYLAND;
@@ -634,6 +726,14 @@ void su_window_destroy(SuWindow *w) {
     if (w->text_input) {
         (void)g_sdl.SDL_StopTextInput(w->win);
     }
+    if (w->vibrator != NULL) {
+        g_sdl.SDL_CloseHaptic(w->vibrator);
+    }
+#if defined(__ANDROID__)
+    if (w->surface != NULL) {
+        ANativeWindow_release(w->surface);
+    }
+#endif
     g_sdl.SDL_DestroyWindow(w->win);
     g_sdl.SDL_QuitSubSystem(OUR_SUBSYSTEMS(w));
     restore_hints();
@@ -648,7 +748,8 @@ uint32_t su_window_render_desc(const SuWindow *w, SuRenderDesc *d) {
     d->hwnd = w->hwnd;
     d->window_system = w->window_system;
     d->window_display = w->display;
-    d->window_surface = w->window_system == SU_RENDER_WINDOW_WAYLAND ? w->surface : NULL;
+    d->window_surface = w->window_system == SU_RENDER_WINDOW_WAYLAND || w->window_system == SU_RENDER_WINDOW_ANDROID
+                            ? w->surface : NULL;
     d->window_id = w->window_system == SU_RENDER_WINDOW_XLIB ? w->xid : 0u;
     d->width = w->last_w != 0u ? w->last_w : 1u;
     d->height = w->last_h != 0u ? w->last_h : 1u;
@@ -675,7 +776,28 @@ void su_window_sdl3_collect_text(SuInputText *out, const SDL_Event *e, SDL_Windo
     }
 }
 
+#if defined(__ANDROID__)
+/* Android's native window: one that went away or was replaced is reported lost, a new one ready. The reference held here
+ * keeps the window valid until the renderer has made its surface, whatever the activity does meanwhile. A window that
+ * survived the trip to the background is treated as new too: the renderer let go of it. */
+static void follow_surface(SuWindow *w, int left, SuWindowEvents *out) {
+    void *now = g_sdl.SDL_GetPointerProperty(g_sdl.SDL_GetWindowProperties(w->win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
+                                             NULL);
+    if (w->surface != NULL && (left || now != w->surface)) {
+        ANativeWindow_release(w->surface);
+        w->surface = NULL;
+        out->surface_lost = 1;
+    }
+    if (w->surface == NULL && now != NULL && !w->background) {
+        ANativeWindow_acquire(now);
+        w->surface = now;
+        out->surface_ready = 1;
+    }
+}
+#endif
+
 uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
+    SuWindowEvents unused;
     SDL_Event e;
     SDL_WindowFlags f;
     uint32_t n = 0;
@@ -687,26 +809,45 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
     if (w == NULL) {
         return SU_E_INVALID_ARGUMENT;
     }
-    if (out != NULL) {
-        memset(out, 0, sizeof *out);
+    if (out == NULL) {
+        out = &unused;
     }
+    memset(out, 0, sizeof *out);
     while (g_sdl.SDL_PollEvent(&e)) {
         SuInputEvent ev[SU_SDL_MAX_EVENTS_PER_SDL_EVENT];
         uint32_t slot;
         uint32_t k;
         uint32_t m;
         n++;
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || e.type == SDL_EVENT_TERMINATING) {
             w->close = 1;
             continue;
         }
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+            out->suspended = 1;
+            w->background = 1;
+            continue;
+        }
+        if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            out->resumed = 1;
+            w->background = 0;
+            continue;
+        }
+        if (e.type == SDL_EVENT_LOW_MEMORY) {
+            out->low_memory = 1;
+            continue;
+        }
+        if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK && !e.key.repeat) {
+            out->back++;
+            continue;
+        }
         if (e.type == SDL_EVENT_TEXT_INPUT) {
-            if (w->text_input && out != NULL) {
+            if (w->text_input) {
                 su_window_sdl3_collect_text(&out->text, &e, w->window_id, w->text_start_ns);
             }
             continue;
         }
-        if (e.type == SDL_EVENT_MOUSE_MOTION) {
+        if (e.type == SDL_EVENT_MOUSE_MOTION || (e.type >= SDL_EVENT_FINGER_DOWN && e.type <= SDL_EVENT_FINGER_CANCELED)) {
             (void)g_sdl.SDL_GetWindowSize(w->win, &w->tr.window_width, &w->tr.window_height);
         }
         if (e.type == SDL_EVENT_WINDOW_MOUSE_ENTER && g_sdl.SDL_GetMouseFocus() == w->win) {
@@ -727,6 +868,9 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
             }
         }
     }
+#if defined(__ANDROID__)
+    follow_surface(w, out->suspended != 0u, out);
+#endif
     f = g_sdl.SDL_GetWindowFlags(w->win);
     (void)g_sdl.SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
     cw = pw > 0 ? (uint32_t)pw : 0u;
@@ -735,7 +879,14 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
         cw = 0u;
         ch = 0u;
     }
-    if (out != NULL) {
+#if defined(__ANDROID__)
+    if (w->surface == NULL) {
+        cw = 0u;
+        ch = 0u;
+    }
+#endif
+    {
+        SDL_Rect safe = {0, 0, 0, 0};
         out->close_requested = w->close ? 1u : 0u;
         out->resized = cw != w->last_w || ch != w->last_h;
         out->width = cw;
@@ -750,6 +901,21 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
         out->pointer_y = w->st.pointer_y;
         out->pointer_inside = w->st.pointer_inside;
         out->pixel_density = g_sdl.SDL_GetWindowPixelDensity(w->win);
+        out->display_scale = g_sdl.SDL_GetWindowDisplayScale(w->win);
+        if (out->display_scale > 0.0f && out->pixel_density > 0.0f) {
+            out->display_scale /= out->pixel_density;
+        } else {
+            out->display_scale = 1.0f;
+        }
+        if (!g_sdl.SDL_GetWindowSafeArea(w->win, &safe) || safe.x < 0 || safe.y < 0 || safe.w <= 0 || safe.h <= 0) {
+            safe.x = safe.y = 0;
+            (void)g_sdl.SDL_GetWindowSize(w->win, &safe.w, &safe.h);
+        }
+        out->safe_x = (uint32_t)safe.x;
+        out->safe_y = (uint32_t)safe.y;
+        out->safe_width = (uint32_t)(safe.w > 0 ? safe.w : 0);
+        out->safe_height = (uint32_t)(safe.h > 0 ? safe.h : 0);
+        out->keyboard_shown = g_sdl.SDL_ScreenKeyboardShown(w->win) ? 1u : 0u;
     }
     w->last_w = cw;
     w->last_h = ch;
@@ -828,6 +994,95 @@ uint32_t su_window_set_text_input(SuWindow *w, int on) {
     return SU_OK;
 }
 
+uint32_t su_window_set_text_area(SuWindow *w, int32_t x, int32_t y, uint32_t width, uint32_t height) {
+    SDL_Rect r;
+    if (w == NULL || width > 65536u || height > 65536u) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    r.x = x;
+    r.y = y;
+    r.w = (int)width;
+    r.h = (int)height;
+    return g_sdl.SDL_SetTextInputArea(w->win, &r, 0) ? SU_OK : SU_E_UNSUPPORTED_METHOD;
+}
+
+uint32_t su_window_pad_rumble(SuWindow *w, uint32_t pad_index, float low_freq, float high_freq, uint32_t duration_ms) {
+    if (w == NULL || pad_index >= SU_INPUT_MAX_PADS || !(low_freq >= 0.0f && low_freq <= 1.0f) ||
+        !(high_freq >= 0.0f && high_freq <= 1.0f)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (!w->gamepads) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    if (w->pads[pad_index] == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (duration_ms == 0u) {
+        low_freq = high_freq = 0.0f;
+    }
+    /* false: this controller has no motors */
+    (void)g_sdl.SDL_RumbleGamepad(w->pads[pad_index], (Uint16)lrintf(low_freq * 65535.0f), (Uint16)lrintf(high_freq * 65535.0f),
+                                  duration_ms);
+    return SU_OK;
+}
+
+uint32_t su_window_vibrate(SuWindow *w, float strength, uint32_t duration_ms) {
+    if (w == NULL || !(strength >= 0.0f && strength <= 1.0f) || duration_ms > 5000u) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+#if defined(__ANDROID__)
+    if (w->vibrator == NULL) {
+        SDL_HapticID *ids;
+        int n = 0;
+        if (!w->haptics) {
+            w->haptics = g_sdl.SDL_InitSubSystem(SDL_INIT_HAPTIC) ? 1 : 0;
+        }
+        ids = w->haptics ? g_sdl.SDL_GetHaptics(&n) : NULL;
+        if (ids != NULL && n > 0) {
+            w->vibrator = g_sdl.SDL_OpenHaptic(ids[0]);
+        }
+        g_sdl.SDL_free(ids);
+        if (w->vibrator != NULL && !g_sdl.SDL_InitHapticRumble(w->vibrator)) {
+            g_sdl.SDL_CloseHaptic(w->vibrator);
+            w->vibrator = NULL;
+        }
+    }
+    if (w->vibrator == NULL) {
+        return SU_E_UNSUPPORTED_METHOD;
+    }
+    if (duration_ms == 0u || strength == 0.0f) {
+        return g_sdl.SDL_StopHapticRumble(w->vibrator) ? SU_OK : SU_E_UNSUPPORTED_METHOD;
+    }
+    return g_sdl.SDL_PlayHapticRumble(w->vibrator, strength, duration_ms) ? SU_OK : SU_E_UNSUPPORTED_METHOD;
+#else
+    return SU_E_UNSUPPORTED_METHOD; /* SDL's haptic devices on a desktop are wheels and joysticks, not the machine */
+#endif
+}
+
+uint32_t su_window_keep_awake(SuWindow *w, int on) {
+    if (w == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    return (on ? g_sdl.SDL_DisableScreenSaver() : g_sdl.SDL_EnableScreenSaver()) ? SU_OK : SU_E_UNSUPPORTED_METHOD;
+}
+
+uint32_t su_window_set_frame_rate(SuWindow *w, float frames_per_second) {
+    if (w == NULL || !(frames_per_second >= 0.0f && frames_per_second <= 1000.0f)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+#if defined(__ANDROID__)
+    if (w->surface != NULL) {
+        /* since Android 11 (API 30), so looked up at run time */
+        int32_t (*set)(ANativeWindow *, float, int8_t) = NULL;
+        *(void **)&set = dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+        if (set != NULL && set(w->surface, frames_per_second, 0) == 0) {
+            return SU_OK;
+        }
+    }
+#endif
+    return SU_E_UNSUPPORTED_METHOD;
+}
+
 uint32_t su_window_get_clipboard_text(SuWindow *w, char *out, size_t capacity, size_t *required) {
     char *text;
     uint32_t status = SU_E_UNSUPPORTED_METHOD;
@@ -901,5 +1156,9 @@ uint32_t su_window_info(const SuWindow *w, SuWindowInfo *out) {
     out->gamepads = w->gamepads ? 1u : 0u;
     out->relative_mouse = w->relative ? 1u : 0u;
     out->pixel_density = g_sdl.SDL_GetWindowPixelDensity(w->win);
+    {
+        const SDL_DisplayMode *mode = g_sdl.SDL_GetCurrentDisplayMode(g_sdl.SDL_GetDisplayForWindow(w->win));
+        out->refresh_rate = mode != NULL ? mode->refresh_rate : 0.0f;
+    }
     return SU_OK;
 }

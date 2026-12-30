@@ -183,7 +183,7 @@ static int no_display(void) {
     wd.width = 320;
     wd.struct_size = 4;
     CHECK(su_window_create(&wd, &w, msg) == SU_E_INVALID_ARGUMENT);
-    CHECK(SU_WINDOW_API_VERSION == 3u);
+    CHECK(SU_WINDOW_API_VERSION == 4u);
     CHECK(su_window_set_cursor_visible(NULL, 0) == SU_E_INVALID_ARGUMENT);
     CHECK(su_window_set_mouse_confine(NULL, 1) == SU_E_INVALID_ARGUMENT);
     CHECK(su_window_set_text_input(w, 1) == SU_E_UNSUPPORTED_METHOD);

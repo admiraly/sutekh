@@ -1,7 +1,8 @@
-/* Sutekh window (generation 1): a native window for the renderer's swapchain and native input, on Linux.
+/* Sutekh window (generation 1): a native window for the renderer's swapchain and native input, on Linux, Windows and
+ * Android.
  *
- * Windows hosts create their own HWND and use su_input_win32 (sutekh/input.h); this header is the Linux
- * counterpart, so a host loop looks the same on both: create a window, create the renderer on it
+ * Windows hosts can also create their own HWND and use su_input_win32 (sutekh/input.h); a host loop looks the same
+ * everywhere: create a window, create the renderer on it
  * (su_window_render_desc fills SuRenderDesc), and every frame poll the window, forward a size change to
  * su_render_resize, sample the input state, and map it per tick (su_input_mapper_tick).
  *
@@ -24,11 +25,23 @@
  * motion is the difference of pointer positions in window coordinates (SDL's logical units: pixels at pixel
  * density 1, fewer than pixels on a scaled display) and SU_INPUT_FLAG_MOUSE_ABSOLUTE is set.
  *
+ * Android: SDL's own activity runs the program (its main is SDL_main, see sutekh/app.h) and owns the one window, which
+ * always has the size of the screen part the app got. What is different from a desktop:
+ *   - The app is sent to the background and brought back. su_window_poll reports `suspended` once; the host saves what
+ *     must not be lost, since the system may end a background app without another word. The next poll sleeps until the
+ *     app is back (sound is paused with it).
+ *   - The native surface goes with it: surface_lost, and surface_ready with a new one. su_window_follow does what the
+ *     renderer needs for that, and for size changes.
+ *   - Fingers arrive as touch contacts (SuInputState.touches), not as a mouse; sutekh/touch.h turns them into controls
+ *     and a pointer. safe_* is the part of the window without camera holes and system bars, display_scale the size of a
+ *     finger-friendly unit.
+ *   - The Back button or gesture is reported in `back` instead of ending the app.
+ *
  * Failure is structured: without the SDL3 library, without a Wayland or X11 display, or when SDL refuses the
  * window, su_window_create returns SU_E_UNSUPPORTED_METHOD with a plain-language message, and nothing else is
  * affected (offscreen rendering still works). Headless builds and the core never depend on this library.
  *
- * Library: su_window (static; Linux and other non-Windows builds, only when the pinned SDL3 headers are present:
+ * Library: su_window (static; only when the pinned SDL3 headers are present:
  * tools/bootstrap_sdl3_headers.py). Threading: SDL's video subsystem is process-global, so one window per process,
  * created, polled and destroyed on the same thread (the main thread on most platforms). */
 /* SPDX-FileCopyrightText: 2026 admiraly */
@@ -47,13 +60,17 @@ extern "C" {
 #endif
 
 #define SU_WINDOW_API
-#define SU_WINDOW_API_VERSION 3u
+#define SU_WINDOW_API_VERSION 4u              /* 4: Android, touch, app life cycle, rumble */
 
 typedef struct SuWindow SuWindow;
 
 #define SU_WINDOW_RESIZABLE 0x1u    /* the user can resize the window */
 #define SU_WINDOW_FULLSCREEN 0x2u   /* borderless fullscreen on the current display (a Steam Deck session) */
 #define SU_WINDOW_NO_GAMEPADS 0x4u  /* do not start SDL's gamepad subsystem (SU_INPUT_FLAG_NO_XINPUT is then set) */
+/* API 4, phones and tablets: hold the screen this way, whichever of the two sides is up; neither or both: any way. The
+ * app's manifest should say the same, or the picture turns once at the start. Ignored on desktops. */
+#define SU_WINDOW_LANDSCAPE 0x8u
+#define SU_WINDOW_PORTRAIT 0x10u
 
 typedef struct SuWindowDesc {
     uint32_t struct_size;   /* sizeof(SuWindowDesc) */
@@ -93,11 +110,55 @@ typedef struct SuWindowEvents {
     float pixel_density;       /* drawable pixels per window coordinate; multiply pointer_x and pointer_y by
                                   pixel_density to convert window coordinates to framebuffer/drawable pixels */
     SuInputText text;          /* committed text for this poll, owned by the caller */
+    /* ---- API 4 ---- */
+    uint32_t suspended;        /* 1: the app left the screen since the previous poll. Save now: the next poll returns only
+                                  when the app is back, and it may never come back (Android) */
+    uint32_t resumed;          /* 1: the app is back on the screen since the previous poll */
+    uint32_t surface_lost;     /* 1: the native surface is gone: su_render_surface_release (su_window_follow does it) */
+    uint32_t surface_ready;    /* 1: there is a new one: su_render_surface_attach (su_window_follow does it) */
+    uint32_t low_memory;       /* 1: the system asks for memory: drop caches, or it ends background apps first */
+    uint32_t back;             /* times the Back button or gesture was used since the previous poll (Android) */
+    uint32_t keyboard_shown;   /* 1 while the on-screen keyboard is open */
+    uint32_t safe_x, safe_y, safe_width, safe_height; /* the part of the window free of camera holes, round corners and
+                                  system bars, in window coordinates */
+    float display_scale;       /* window coordinates per unit of 1/160 inch (Android) or 1/96 inch (desktops): sizes that
+                                  fingers and eyes should find the same on every screen are given in such units */
 } SuWindowEvents;
 
 /* Processes every pending window-system event: window state, and keyboard, mouse and gamepad events into the
  * window's input state. Call once per frame, before su_window_sample_input. out may be NULL. */
 SU_WINDOW_API uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out);
+/* Keeps a renderer on this window; call after su_window_poll and before drawing. Releases the surface when it is lost,
+ * attaches the new one, forwards a new size. SU_OK: draw; SU_E_RESOURCE_LIMIT: nothing to draw to now (minimized or in
+ * the background); otherwise what su_render_surface_attach reported. */
+static inline uint32_t su_window_follow(const SuWindow *w, const SuWindowEvents *ev, SuRenderer *r) {
+    uint32_t st;
+    if (w == NULL || ev == NULL || r == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (ev->surface_lost != 0u) {
+        st = su_render_surface_release(r);
+        if (st != SU_OK) {
+            return st;
+        }
+    }
+    if (ev->surface_ready != 0u) {
+        SuRenderDesc d = {0};
+        d.struct_size = sizeof d;
+        d.device_index = -1;
+        st = su_window_render_desc(w, &d);
+        if (st == SU_OK) {
+            st = su_render_surface_attach(r, &d);
+        }
+        if (st != SU_OK) {
+            return st;
+        }
+    } else if (ev->resized != 0u) {
+        su_render_resize(r, ev->width, ev->height);
+    }
+    return ev->presentable != 0u ? SU_OK : SU_E_RESOURCE_LIMIT;
+}
+
 /* The input state, with sample_ns = now (su_platform monotonic clock); then clears the relative quantities and
  * the per-sample flags, as su_input_win32_sample does. */
 SU_WINDOW_API uint32_t su_window_sample_input(SuWindow *w, SuInputState *out);
@@ -117,6 +178,9 @@ SU_WINDOW_API uint32_t su_window_set_mouse_confine(SuWindow *w, int confined);
  * delivered through the usual poll. Returns SU_E_UNSUPPORTED_METHOD without a window
  * or when the platform refuses the request. */
 SU_WINDOW_API uint32_t su_window_set_text_input(SuWindow *w, int on);
+/* API 4: where the edited text is, in window coordinates, so that the on-screen keyboard (which text input opens on
+ * phones) and input-method windows do not cover it. */
+SU_WINDOW_API uint32_t su_window_set_text_area(SuWindow *w, int32_t x, int32_t y, uint32_t width, uint32_t height);
 /* Clipboard get reports the required capacity including NUL. Pass out = NULL and
  * capacity = 0 to query it. An undersized buffer returns SU_E_RESOURCE_LIMIT with an
  * empty string. Clipboard unavailable or no window returns SU_E_UNSUPPORTED_METHOD.
@@ -132,14 +196,31 @@ SU_WINDOW_API uint32_t su_window_set_size(SuWindow *w, uint32_t width, uint32_t 
 SU_WINDOW_API uint32_t su_window_minimize(SuWindow *w);
 SU_WINDOW_API uint32_t su_window_restore(SuWindow *w);
 
+/* ---- API 4 ---- */
+
+/* Runs the low- and high-frequency motors of a controller at 0..1 for duration_ms (0 stops them). A controller without
+ * motors is SU_OK and does nothing. SU_E_INVALID_ARGUMENT: a bad slot, no controller in it, or a strength that is not
+ * in 0..1; SU_E_UNSUPPORTED_METHOD: no gamepad subsystem. */
+SU_WINDOW_API uint32_t su_window_pad_rumble(SuWindow *w, uint32_t pad_index, float low_freq, float high_freq,
+                                            uint32_t duration_ms);
+/* Vibrates the phone itself at strength 0..1 for duration_ms, at most 5000 (0 stops). SU_E_UNSUPPORTED_METHOD where
+ * there is no vibration motor (every desktop) or the app lacks android.permission.VIBRATE. */
+SU_WINDOW_API uint32_t su_window_vibrate(SuWindow *w, float strength, uint32_t duration_ms);
+/* While on (the default), the screen does not dim or lock while the window is open. Turn it off in menus. */
+SU_WINDOW_API uint32_t su_window_keep_awake(SuWindow *w, int on);
+/* Tells the display how often the host presents (30, 60, 120...; 0: no wish), so that a phone can lower its refresh rate
+ * and save power, or raise it. A wish: pace the loop as well. SU_E_UNSUPPORTED_METHOD before Android 11 and elsewhere. */
+SU_WINDOW_API uint32_t su_window_set_frame_rate(SuWindow *w, float frames_per_second);
+
 typedef struct SuWindowInfo {
     char backend[32];          /* "SDL 3.4.16": the runtime library's version */
-    char video_driver[16];     /* "wayland" or "x11" */
-    uint32_t window_system;    /* SU_RENDER_WINDOW_WAYLAND or SU_RENDER_WINDOW_XLIB */
+    char video_driver[16];     /* "wayland", "x11", "windows" or "android" */
+    uint32_t window_system;    /* SU_RENDER_WINDOW_*; NONE on Windows (an HWND) */
     uint32_t gamepads;         /* 1 when the gamepad subsystem is running */
     uint32_t relative_mouse;   /* 1 while relative mouse mode is on */
     float pixel_density;       /* drawable pixels per window coordinate (multiply window coords by pixel_density
                                   to get framebuffer/drawable pixels) */
+    float refresh_rate;        /* API 4: of the display the window is on, in Hz; 0 when unknown */
 } SuWindowInfo;
 SU_WINDOW_API uint32_t su_window_info(const SuWindow *w, SuWindowInfo *out);
 

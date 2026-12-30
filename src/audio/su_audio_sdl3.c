@@ -76,7 +76,11 @@ static int load_sdl(char *msg) {
         return 1;
     }
     if (name == NULL || name[0] == '\0') {
+#if defined(__ANDROID__)
+        name = "libSDL3.so"; /* from the app's own package */
+#else
         name = "libSDL3.so.0";
+#endif
     }
     g_sdl.lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (g_sdl.lib == NULL) {
