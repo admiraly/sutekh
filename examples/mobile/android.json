@@ -1,0 +1,10 @@
+{
+    "package": "com.example.sutekhdemo",
+    "name": "Sutekh Demo",
+    "version_code": 1,
+    "version_name": "0.1",
+    "orientation": "landscape",
+    "permissions": ["INTERNET", "ACCESS_NETWORK_STATE", "VIBRATE"],
+    "icon": "icon.png",
+    "icon_background": "#1b1e2e"
+}
