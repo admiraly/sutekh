@@ -167,6 +167,7 @@
 
 typedef struct VkFns {
     void *lib;
+    uint32_t instance_version;          /* of the loader */
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
     PFN_vkEnumerateInstanceVersion vkEnumerateInstanceVersion;
 #define X(name) PFN_##name name;
@@ -182,6 +183,7 @@ typedef struct VkFns {
      * only (with local Xlib typedefs), so the other translation units never see window-system names. */
     PFN_vkVoidFunction vkCreateWaylandSurfaceKHR;
     PFN_vkVoidFunction vkCreateXlibSurfaceKHR;
+    PFN_vkVoidFunction vkCreateAndroidSurfaceKHR;
 #endif
 } VkFns;
 
@@ -447,12 +449,15 @@ typedef struct SkyPush {
 
 typedef struct PostPush {
     float p[4];
+    float unused[4];
+    float rot[4];             /* cos and sin of the display rotation (output.vert, hud.vert) */
 } PostPush;
 
 /* Bloom passes and the bloom output pass (see shaders/bloom_*.frag, post_bloom.frag). */
 typedef struct BloomPush {
     float a[4];
     float b[4];
+    float rot[4];             /* as in PostPush; only the output pass reads it */
 } BloomPush;
 
 #define BLOOM_MAX_LEVELS 12u
@@ -507,6 +512,10 @@ typedef struct DrawItem {
     uint8_t colored;          /* 1: mesh has per-vertex color buffer (binding 2) */
     DrawInstance inst;
 } DrawItem;
+
+/* Test seam: an offscreen renderer stores its output turned by this many clockwise quarter turns, as a swapchain on a
+ * turned display is. su_render_readback then returns the stored image (phys_w x phys_h). */
+void su_rvk_test_turns(SuRenderer *r, uint32_t turns);
 
 struct SuRenderer {
     VkFns f;
@@ -600,7 +609,16 @@ struct SuRenderer {
     int offscreen;
     void *hwnd;
     uint32_t window_system;             /* SU_RENDER_WINDOW_* (NONE for an HWND or offscreen) */
-    uint32_t width, height;
+    uint32_t width, height;             /* output size as the player sees it (HUD pixels) */
+    uint32_t scene_w, scene_h;          /* the scene targets: output size times scale */
+    int needs_scene;                    /* the scale changed: rebuild the scene targets */
+    int surface_lost;                   /* the platform took the surface away */
+    uint32_t phys_w, phys_h;            /* the output images: width x height, swapped when stored turned by 90 or 270 */
+    uint32_t turns;                     /* quarter turns (clockwise) from the picture to the stored image */
+    float scale;
+    int no_turn;                        /* an outdoor scene draws the output itself: let the compositor turn it */
+    int tile_pass;                      /* SU_RENDER_FLAG_TILE_PASS */
+    VkFormat hdr_format;                /* the scene colour target */
     uint32_t want_width, want_height;
     int needs_rebuild;
     int paused;                         /* su_render_resize(0 x 0): no frame touches the swapchain */

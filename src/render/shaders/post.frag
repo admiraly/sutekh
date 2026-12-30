@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 admiraly
 // SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
 // Tonemapping from the linear HDR scene to the sRGB output (the attachment format applies the sRGB encoding).
+// The scene is read at the same place of the picture: texel by texel at render scale 1 (nearest sampler), filtered below.
 // Mode 0: exposure, then the ACES-fitted curve of Narkowicz (2015); mode 1: exposure, then clamp.
 #version 450
 layout(set = 0, binding = 0) uniform sampler2D t_hdr;
@@ -15,7 +16,7 @@ vec3 aces(vec3 x) {
 }
 
 void main() {
-    vec4 scene = texelFetch(t_hdr, ivec2(gl_FragCoord.xy), 0);
+    vec4 scene = textureLod(t_hdr, v_ndc * 0.5 + 0.5, 0.0);
     vec3 c = scene.rgb * pc.p.x;
     o_color = vec4(mod(pc.p.y, 2.0) == 0.0 ? aces(c) : clamp(c, 0.0, 1.0),
                    pc.p.y >= 2.0 ? clamp(scene.a, 0.0, 1.0) : 1.0);

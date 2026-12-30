@@ -19,8 +19,8 @@ vec3 aces(vec3 x) {
 }
 
 void main() {
-    vec2 uv = gl_FragCoord.xy / vec2(textureSize(t_hdr, 0));
-    vec4 scene = texelFetch(t_hdr, ivec2(gl_FragCoord.xy), 0);
+    vec2 uv = v_ndc * 0.5 + 0.5;
+    vec4 scene = textureLod(t_hdr, uv, 0.0);
     vec3 c = scene.rgb + texture(t_bloom, uv).rgb * pc.a.z;
     float ex = pc.a.x;
     if (pc.a.w > 0.5) {

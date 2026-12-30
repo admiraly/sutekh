@@ -2,19 +2,23 @@
  * pipeline cache) and frame orchestration. Resources and uploads are in su_render_res.c, the camera-relative scene
  * in su_render_scene.c.
  *
- * The Vulkan loader is opened at run time (vulkan-1.dll / libvulkan.so.1) and every entry point is fetched through
- * vkGetInstanceProcAddr / vkGetDeviceProcAddr, so the library has no link-time Vulkan dependency and fails with a
- * reason when Vulkan is missing.
+ * The Vulkan loader is opened at run time (vulkan-1.dll / libvulkan.so.1 / libvulkan.so on Android) and every entry
+ * point is fetched through vkGetInstanceProcAddr / vkGetDeviceProcAddr, so the library has no link-time Vulkan
+ * dependency and fails with a reason when Vulkan is missing.
  *
  * Frame structure: [queued uploads: copies + barriers] -> scene pass into an RGBA16F target with a reversed-Z D32
  * depth buffer (sky, opaque and masked PBR, debug meshes and lines, blended PBR, additive effects) -> output pass
  * into the swapchain image or the offscreen RGBA8 sRGB image (tonemapping, then the HUD) -> [offscreen readback
- * copy]. */
+ * copy]. With SU_RENDER_FLAG_TILE_PASS the scene pass has two attachments and two subpasses (make_tile_pass). The
+ * scene targets may be smaller than the output (su_render_set_scale), and the output pass turns the picture when the
+ * display is turned (pre_rotate), so that a phone's compositor does not have to do it in a pass of its own. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
 #include "render/su_render_vk_int.h"
 
-#if !defined(_WIN32)
+#if defined(__ANDROID__)
+#include <vulkan/vulkan_android.h>
+#elif !defined(_WIN32)
 /* The Xlib types VK_KHR_xlib_surface names, declared here so that building needs no X11 headers (identical to
  * Xlib's own typedefs; repeating an identical typedef is valid C11). VK_KHR_wayland_surface only names incomplete
  * struct wl_display / wl_surface pointers. Only this translation unit sees these names. */
@@ -50,13 +54,17 @@ static int load_loader(VkFns *f, char *msg) {
             (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress((HMODULE)f->lib, "vkGetInstanceProcAddr");
     }
 #else
+#if defined(__ANDROID__)
+    f->lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+#else
     f->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
     if (f->lib != NULL) {
         *(void **)&f->vkGetInstanceProcAddr = dlsym(f->lib, "vkGetInstanceProcAddr");
     }
 #endif
     if (f->vkGetInstanceProcAddr == NULL) {
-        set_msg(msg, "no Vulkan loader on this system (vulkan-1.dll / libvulkan.so.1 not found)");
+        set_msg(msg, "no Vulkan loader on this system (vulkan-1.dll / libvulkan.so.1 / libvulkan.so not found)");
         return 0;
     }
 #define X(name) f->name = (PFN_##name)f->vkGetInstanceProcAddr(NULL, #name);
@@ -92,6 +100,7 @@ static void load_instance_fns(VkFns *f, VkInstance inst) {
 #if !defined(_WIN32)
     f->vkCreateWaylandSurfaceKHR = f->vkGetInstanceProcAddr(inst, "vkCreateWaylandSurfaceKHR");
     f->vkCreateXlibSurfaceKHR = f->vkGetInstanceProcAddr(inst, "vkCreateXlibSurfaceKHR");
+    f->vkCreateAndroidSurfaceKHR = f->vkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
 #endif
 }
 
@@ -216,8 +225,8 @@ static int make_instance(VkFns *f, const char *surface_ext, int validation, Vali
     if (f->vkEnumerateInstanceVersion != NULL) {
         (void)f->vkEnumerateInstanceVersion(&version);
     }
-    if (version < VK_API_VERSION_1_2) {
-        set_msg(msg, "the Vulkan loader supports instance version %u.%u; 1.2 is required", VK_API_VERSION_MAJOR(version),
+    if (version < VK_API_VERSION_1_1) {
+        set_msg(msg, "the Vulkan loader supports instance version %u.%u; 1.1 is required", VK_API_VERSION_MAJOR(version),
                 VK_API_VERSION_MINOR(version));
         return 0;
     }
@@ -251,7 +260,8 @@ static int make_instance(VkFns *f, const char *surface_ext, int validation, Vali
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "sutekh";
     app.pEngineName = "sutekh";
-    app.apiVersion = VK_API_VERSION_1_2;
+    f->instance_version = version;
+    app.apiVersion = version < VK_API_VERSION_1_2 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
@@ -403,8 +413,8 @@ static int describe(VkFns *f, VkPhysicalDevice pd, VkSurfaceKHR surface, SuRende
         f->vkGetPhysicalDeviceFeatures(pd, &ft);
         info->bc_textures = ft.textureCompressionBC == VK_TRUE;
     }
-    if (p.apiVersion < VK_API_VERSION_1_2) {
-        snprintf(info->why_not, sizeof info->why_not, "device supports Vulkan %u.%u; 1.2 is required",
+    if (p.apiVersion < VK_API_VERSION_1_1) {
+        snprintf(info->why_not, sizeof info->why_not, "device supports Vulkan %u.%u; 1.1 is required",
                  VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion));
     } else if (family < 0) {
         snprintf(info->why_not, sizeof info->why_not,
@@ -556,7 +566,11 @@ static int make_image(SuRenderer *r, uint32_t w, uint32_t h, VkFormat fmt, VkIma
         return 0;
     }
     r->f.vkGetImageMemoryRequirements(r->dev, *img, &req);
-    if (!su_rvk_find_memory(r, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type)) {
+    /* a transient attachment lives in tile memory; with a lazily allocated type it costs no main memory at all */
+    if (((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0u ||
+         !su_rvk_find_memory(r, req.memoryTypeBits,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, &type)) &&
+        !su_rvk_find_memory(r, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type)) {
         return 0;
     }
     memset(&ai, 0, sizeof ai);
@@ -595,6 +609,86 @@ static void free_image(SuRenderer *r, VkImage *img, VkDeviceMemory *mem, VkImage
 
 /* ---------- render passes ---------- */
 
+/* SU_RENDER_FLAG_TILE_PASS: subpass 0 draws sky, opaque and masked surfaces and debug geometry, subpass 1 everything
+ * that blends, with depth read-only and readable as an input attachment. Both write the one colour target, and the
+ * dependency between them is by region, so a tile-based GPU keeps colour and depth in tile memory for the whole pass
+ * and only writes the finished colour out. */
+static int make_tile_pass(SuRenderer *r) {
+    VkAttachmentDescription at[2];
+    VkAttachmentReference color = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference depth = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference depth_ro = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    VkSubpassDescription sub[2];
+    VkSubpassDependency dep[3];
+    VkRenderPassCreateInfo pi;
+    const VkPipelineStageFlags z = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    const VkPipelineStageFlags out = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    memset(at, 0, sizeof at);
+    at[0].format = r->hdr_format;
+    at[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    at[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    at[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    at[1] = at[0];
+    at[1].format = r->depth_format;
+    at[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    memset(sub, 0, sizeof sub);
+    sub[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub[0].colorAttachmentCount = 1;
+    sub[0].pColorAttachments = &color;
+    sub[0].pDepthStencilAttachment = &depth;
+    sub[1] = sub[0];
+    sub[1].pDepthStencilAttachment = &depth_ro;
+    sub[1].inputAttachmentCount = 1;
+    sub[1].pInputAttachments = &depth_ro;
+    memset(dep, 0, sizeof dep);
+    /* the previous frame's use of the two targets: its scene pass, then sampling in bloom and output */
+    dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep[0].dstSubpass = 0;
+    dep[0].srcStageMask = out | z | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[0].dstStageMask = out | z;
+    dep[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep[1].srcSubpass = 0;
+    dep[1].dstSubpass = 1;
+    dep[1].srcStageMask = out | z;
+    dep[1].dstStageMask = out | z | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; /* the write: discarding depth at the end */
+    dep[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    dep[2].srcSubpass = 1;
+    dep[2].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dep[2].srcStageMask = out | z;
+    dep[2].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep[2].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    memset(&pi, 0, sizeof pi);
+    pi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    pi.attachmentCount = 2;
+    pi.pAttachments = at;
+    pi.subpassCount = 2;
+    pi.pSubpasses = sub;
+    pi.dependencyCount = 3;
+    pi.pDependencies = dep;
+    return r->f.vkCreateRenderPass(r->dev, &pi, NULL, &r->scene_pass) == VK_SUCCESS;
+}
+
+/* The scene colour format of the tile pass: 32 bits per pixel where it can be blended and filtered. */
+static VkFormat pick_tile_format(SuRenderer *r) {
+    VkFormatProperties fp;
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    r->f.vkGetPhysicalDeviceFormatProperties(r->pd, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
+    return (fp.optimalTilingFeatures & need) == need ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : HDR_FORMAT;
+}
+
 static int make_scene_pass(SuRenderer *r) {
     VkAttachmentDescription at[4];
     VkAttachmentReference cref;
@@ -610,6 +704,9 @@ static int make_scene_pass(SuRenderer *r) {
     VkSubpassDescription sub[4];
     VkSubpassDependency dep[8];
     VkRenderPassCreateInfo pi;
+    if (r->tile_pass) {
+        return make_tile_pass(r);
+    }
     memset(at, 0, sizeof at);
     at[0].format = HDR_FORMAT;
     at[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1368,7 +1465,7 @@ static int make_pipe(SuRenderer *r, const PipeSpec *s, VkPipeline *out) {
         gi.layout = r->sprite_layout;
     }
     gi.renderPass = s->post ? r->post_pass : s->shadow ? r->shadow_pass : r->scene_pass;
-    gi.subpass = (uint32_t)s->subpass;
+    gi.subpass = r->tile_pass && gi.renderPass == r->scene_pass ? (s->subpass == 3 ? 1u : 0u) : (uint32_t)s->subpass;
     if (s->bloom == 1 || s->bloom == 3) { /* 1: downsample (one sampler), 3: upsample (three samplers) */
         gi.layout = s->bloom == 1 ? r->bloom_layout : r->bloom3_layout;
         gi.renderPass = r->bloom_pass;
@@ -1596,11 +1693,11 @@ static int make_pipelines(SuRenderer *r) {
     s.layout = 1;
     s.depth_test = 1;
     s.subpass = 1;
-    ok = ok && make_pipe(r, &s, &r->distortion_quad_pipe);
+    ok = ok && (r->tile_pass || make_pipe(r, &s, &r->distortion_quad_pipe));
     s.vs = su_shader_fx_mesh_vert;
     s.vs_bytes = sizeof su_shader_fx_mesh_vert;
     s.vin = VIN_FXMESH;
-    for (i = 0; i < 2u; i++) {
+    for (i = 0; i < 2u && !r->tile_pass; i++) {
         s.cull = i == 0u;
         ok = ok && make_pipe(r, &s, &r->distortion_mesh_pipe[i]);
     }
@@ -1612,7 +1709,7 @@ static int make_pipelines(SuRenderer *r) {
     s.vin = VIN_NONE;
     s.layout = 5;
     s.subpass = 2;
-    ok = ok && make_pipe(r, &s, &r->distortion_resolve_pipe);
+    ok = ok && (r->tile_pass || make_pipe(r, &s, &r->distortion_resolve_pipe));
     for (i = 0; i < 3u && ok; i++) {
         static const int blends[3] = {BLEND_ALPHA, BLEND_PREMUL, BLEND_ADD};
         memset(&s, 0, sizeof s);
@@ -1629,8 +1726,8 @@ static int make_pipelines(SuRenderer *r) {
     }
     /* output pass */
     memset(&s, 0, sizeof s);
-    s.vs = su_shader_fullscreen_vert;
-    s.vs_bytes = sizeof su_shader_fullscreen_vert;
+    s.vs = su_shader_output_vert;
+    s.vs_bytes = sizeof su_shader_output_vert;
     s.fs = su_shader_post_frag;
     s.fs_bytes = sizeof su_shader_post_frag;
     s.vin = VIN_NONE;
@@ -1653,8 +1750,8 @@ static int make_pipelines(SuRenderer *r) {
         outs[2] = &r->post_bloom_pipe;
         for (k = 0; k < 3u && ok; k++) {
             memset(&s, 0, sizeof s);
-            s.vs = su_shader_fullscreen_vert;
-            s.vs_bytes = sizeof su_shader_fullscreen_vert;
+            s.vs = bl[k].kind == 2 ? su_shader_output_vert : su_shader_fullscreen_vert;
+            s.vs_bytes = bl[k].kind == 2 ? sizeof su_shader_output_vert : sizeof su_shader_fullscreen_vert;
             s.fs = bl[k].fs;
             s.fs_bytes = bl[k].fs_bytes;
             s.vin = VIN_NONE;
@@ -2467,6 +2564,19 @@ static int make_meshes(SuRenderer *r) {
 
 static void destroy_bloom_targets(SuRenderer *r);
 
+/* The targets the scene is drawn into (at the render scale). */
+static void destroy_scene_targets(SuRenderer *r) {
+    destroy_bloom_targets(r);
+    if (r->hdr_fb != VK_NULL_HANDLE) {
+        r->f.vkDestroyFramebuffer(r->dev, r->hdr_fb, NULL);
+        r->hdr_fb = VK_NULL_HANDLE;
+    }
+    free_image(r, &r->hdr_img, &r->hdr_mem, &r->hdr_view);
+    free_image(r, &r->scene_img, &r->scene_mem, &r->scene_view);
+    free_image(r, &r->distortion_img, &r->distortion_mem, &r->distortion_view);
+    free_image(r, &r->depth_img, &r->depth_mem, &r->depth_view);
+}
+
 static void destroy_targets(SuRenderer *r) {
     uint32_t i;
     for (i = 0; i < r->image_count; i++) {
@@ -2484,15 +2594,7 @@ static void destroy_targets(SuRenderer *r) {
         r->rendered[i] = VK_NULL_HANDLE;
     }
     r->image_count = 0;
-    destroy_bloom_targets(r);
-    if (r->hdr_fb != VK_NULL_HANDLE) {
-        r->f.vkDestroyFramebuffer(r->dev, r->hdr_fb, NULL);
-        r->hdr_fb = VK_NULL_HANDLE;
-    }
-    free_image(r, &r->hdr_img, &r->hdr_mem, &r->hdr_view);
-    free_image(r, &r->scene_img, &r->scene_mem, &r->scene_view);
-    free_image(r, &r->distortion_img, &r->distortion_mem, &r->distortion_view);
-    free_image(r, &r->depth_img, &r->depth_mem, &r->depth_view);
+    destroy_scene_targets(r);
     free_image(r, &r->color_img, &r->color_mem, &r->color_view);
     su_rvk_free_buffer(r, &r->readback);
 }
@@ -2546,11 +2648,16 @@ static void write_sets(SuRenderer *r, VkDescriptorSet set, uint32_t n, const VkI
     r->f.vkUpdateDescriptorSets(r->dev, n, w, 0, NULL);
 }
 
+/* How the output pass reads the scene: exact texels at scale 1, filtered otherwise. */
+static VkSampler scene_sampler(const SuRenderer *r) {
+    return r->scene_w == r->width && r->scene_h == r->height ? r->nearest : r->bloom_sampler;
+}
+
 /* Bloom chains at half resolution. A has L levels (down to about 2 texels, for the auto exposure average), B has L - 1.
  * Not being able to build them (small target, no memory) only turns bloom off; the frame still renders. */
 static void make_bloom_targets(SuRenderer *r) {
-    uint32_t bw = r->width / 2u;
-    uint32_t bh = r->height / 2u;
+    uint32_t bw = r->scene_w / 2u;
+    uint32_t bh = r->scene_h / 2u;
     uint32_t s = bw < bh ? bw : bh;
     uint32_t levels = 1;
     uint32_t c;
@@ -2668,7 +2775,7 @@ static void make_bloom_targets(SuRenderer *r) {
         v[0] = r->hdr_view;
         v[1] = r->bl_view[1][0];
         v[2] = r->bl_view[0][levels - 1u];
-        lin[0] = r->nearest;
+        lin[0] = scene_sampler(r);
         write_sets(r, r->bl_final_set, 3, v, lin);
     }
     r->bloom_count = levels;
@@ -2678,22 +2785,30 @@ fail:
     destroy_bloom_targets(r);
 }
 
-/* HDR colour, depth, the scene framebuffer, the output framebuffers; the output pass input set. */
-static int make_framebuffers(SuRenderer *r) {
-    uint32_t i;
+/* HDR colour, depth, the scene framebuffer, bloom; the output pass input set. */
+static int make_scene_targets(SuRenderer *r) {
     VkImageView att[4];
     VkFramebufferCreateInfo fi;
-    if (!make_image(r, r->width, r->height, r->depth_format,
-                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    r->scene_w = (uint32_t)((float)r->width * r->scale + 0.5f);
+    r->scene_h = (uint32_t)((float)r->height * r->scale + 0.5f);
+    r->scene_w = r->scene_w > 0u ? r->scene_w : 1u;
+    r->scene_h = r->scene_h > 0u ? r->scene_h : 1u;
+    r->needs_scene = 0;
+    if (!make_image(r, r->scene_w, r->scene_h, r->depth_format,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                        (r->tile_pass ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT),
                     VK_IMAGE_ASPECT_DEPTH_BIT, &r->depth_img, &r->depth_mem, &r->depth_view) ||
-        !make_image(r, r->width, r->height, HDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_img, &r->hdr_mem, &r->hdr_view) ||
-        !make_image(r, r->width, r->height, HDR_FORMAT,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, &r->scene_img, &r->scene_mem, &r->scene_view) ||
-        !make_image(r, r->width, r->height, VK_FORMAT_R32G32B32A32_SFLOAT,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, &r->distortion_img, &r->distortion_mem, &r->distortion_view)) {
+        !make_image(r, r->scene_w, r->scene_h, r->hdr_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_img, &r->hdr_mem, &r->hdr_view)) {
+        return 0;
+    }
+    if (!r->tile_pass &&
+        (!make_image(r, r->scene_w, r->scene_h, HDR_FORMAT,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->scene_img, &r->scene_mem, &r->scene_view) ||
+         !make_image(r, r->scene_w, r->scene_h, VK_FORMAT_R32G32B32A32_SFLOAT,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->distortion_img, &r->distortion_mem, &r->distortion_view))) {
         return 0;
     }
     att[0] = r->hdr_view;
@@ -2703,16 +2818,16 @@ static int make_framebuffers(SuRenderer *r) {
     memset(&fi, 0, sizeof fi);
     fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fi.renderPass = r->scene_pass;
-    fi.attachmentCount = 4;
+    fi.attachmentCount = r->tile_pass ? 2u : 4u;
     fi.pAttachments = att;
-    fi.width = r->width;
-    fi.height = r->height;
+    fi.width = r->scene_w;
+    fi.height = r->scene_h;
     fi.layers = 1;
     if (r->f.vkCreateFramebuffer(r->dev, &fi, NULL, &r->hdr_fb) != VK_SUCCESS) {
         return 0;
     }
-    write_image_set(r, r->post_set, r->hdr_view, r->nearest);
-    {
+    write_image_set(r, r->post_set, r->hdr_view, scene_sampler(r));
+    if (!r->tile_pass) {
         VkDescriptorImageInfo images[3];
         VkWriteDescriptorSet writes[3];
         uint32_t slot;
@@ -2746,6 +2861,21 @@ static int make_framebuffers(SuRenderer *r) {
         r->f.vkUpdateDescriptorSets(r->dev, 1, &w, 0, NULL);
     }
     make_bloom_targets(r);
+    return 1;
+}
+
+/* The scene targets and one output framebuffer per output image. */
+static int make_framebuffers(SuRenderer *r) {
+    uint32_t i;
+    VkFramebufferCreateInfo fi;
+    if (!make_scene_targets(r)) {
+        return 0;
+    }
+    memset(&fi, 0, sizeof fi);
+    fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fi.width = r->phys_w;
+    fi.height = r->phys_h;
+    fi.layers = 1;
     for (i = 0; i < r->image_count; i++) {
         VkSemaphoreCreateInfo si;
         fi.renderPass = r->post_pass;
@@ -2763,8 +2893,47 @@ static int make_framebuffers(SuRenderer *r) {
     return 1;
 }
 
+/* The output is stored turned clockwise by `turns` quarter turns: a display that is turned against its natural
+ * position (a phone held sideways) reports that transform, and an image already stored that way is shown without an
+ * extra pass by the compositor. width/height stay the picture's own size. */
+static void pre_rotate(SuRenderer *r, uint32_t turns) {
+    r->turns = turns & 3u;
+    r->phys_w = (r->turns & 1u) != 0u ? r->height : r->width;
+    r->phys_h = (r->turns & 1u) != 0u ? r->width : r->height;
+}
+
+/* A rectangle of the picture in the stored image. */
+static VkRect2D turn_rect(const SuRenderer *r, VkRect2D a) {
+    VkRect2D b = a;
+    const int32_t w = (int32_t)a.extent.width;
+    const int32_t h = (int32_t)a.extent.height;
+    if ((r->turns & 1u) != 0u) {
+        b.extent.width = a.extent.height;
+        b.extent.height = a.extent.width;
+    }
+    if (r->turns == 1u) {
+        b.offset.x = (int32_t)r->height - a.offset.y - h;
+        b.offset.y = a.offset.x;
+    } else if (r->turns == 2u) {
+        b.offset.x = (int32_t)r->width - a.offset.x - w;
+        b.offset.y = (int32_t)r->height - a.offset.y - h;
+    } else if (r->turns == 3u) {
+        b.offset.x = a.offset.y;
+        b.offset.y = (int32_t)r->width - a.offset.x - w;
+    }
+    return b;
+}
+
+static void turn_push(const SuRenderer *r, float rot[4]) {
+    static const float c[4][2] = {{1.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}, {0.0f, -1.0f}};
+    rot[0] = c[r->turns][0];
+    rot[1] = c[r->turns][1];
+    rot[2] = rot[3] = 0.0f;
+}
+
 static int make_offscreen_targets(SuRenderer *r) {
-    if (!make_image(r, r->width, r->height, r->color_format,
+    pre_rotate(r, r->turns);
+    if (!make_image(r, r->phys_w, r->phys_h, r->color_format,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                     &r->color_img, &r->color_mem, &r->color_view)) {
         return 0;
@@ -2782,6 +2951,8 @@ static int make_offscreen_targets(SuRenderer *r) {
 /* (Re)creates the swapchain for the current window size. Returns 1 when ready, 0 on failure, -1 when the window
  * has no area (minimized). */
 static int make_swapchain(SuRenderer *r) {
+    uint32_t turns = 0;
+    VkResult vr;
     VkSurfaceCapabilitiesKHR caps;
     VkPresentModeKHR modes[16];
     uint32_t nmodes = 16;
@@ -2789,7 +2960,9 @@ static int make_swapchain(SuRenderer *r) {
     VkSwapchainKHR old = r->swapchain;
     uint32_t i;
     uint32_t n;
-    if (r->f.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(r->pd, r->surface, &caps) != VK_SUCCESS) {
+    vr = r->f.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(r->pd, r->surface, &caps);
+    if (vr != VK_SUCCESS) {
+        r->surface_lost = vr == VK_ERROR_SURFACE_LOST_KHR;
         return 0;
     }
     if (caps.currentExtent.width != UINT32_MAX) {
@@ -2820,6 +2993,18 @@ static int make_swapchain(SuRenderer *r) {
         }
     }
     n = caps.minImageCount + 1u;
+    if (r->window_system == SU_RENDER_WINDOW_ANDROID) {
+        n = caps.minImageCount > 3u ? caps.minImageCount : 3u; /* more only adds latency and memory on a phone */
+        if (!r->no_turn) {
+            turns = (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) != 0    ? 1u
+                    : (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) != 0 ? 2u
+                    : (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) != 0 ? 3u
+                                                                                              : 0u;
+        } else if ((caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
+            caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR; /* the compositor turns the picture */
+        }
+    }
+    pre_rotate(r, turns);
     if (caps.maxImageCount != 0u && n > caps.maxImageCount) {
         n = caps.maxImageCount;
     }
@@ -2832,8 +3017,8 @@ static int make_swapchain(SuRenderer *r) {
     sci.minImageCount = n;
     sci.imageFormat = r->color_format;
     sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    sci.imageExtent.width = r->width;
-    sci.imageExtent.height = r->height;
+    sci.imageExtent.width = r->phys_w;
+    sci.imageExtent.height = r->phys_h;
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -2846,7 +3031,9 @@ static int make_swapchain(SuRenderer *r) {
     sci.oldSwapchain = old;
     (void)r->f.vkDeviceWaitIdle(r->dev);
     destroy_targets(r);
-    if (r->f.vkCreateSwapchainKHR(r->dev, &sci, NULL, &r->swapchain) != VK_SUCCESS) {
+    vr = r->f.vkCreateSwapchainKHR(r->dev, &sci, NULL, &r->swapchain);
+    if (vr != VK_SUCCESS) {
+        r->surface_lost = vr == VK_ERROR_SURFACE_LOST_KHR || vr == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
         r->swapchain = VK_NULL_HANDLE;
         if (old != VK_NULL_HANDLE) {
             r->f.vkDestroySwapchainKHR(r->dev, old, NULL);
@@ -3180,7 +3367,11 @@ static const char *surface_extension(const SuRenderDesc *d, uint32_t ws) {
         return "";
 #endif
     }
-#if !defined(_WIN32)
+#if defined(__ANDROID__)
+    if (ws == SU_RENDER_WINDOW_ANDROID) {
+        return VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
+    }
+#elif !defined(_WIN32)
     if (ws == SU_RENDER_WINDOW_WAYLAND) {
         return VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
     }
@@ -3191,7 +3382,54 @@ static const char *surface_extension(const SuRenderDesc *d, uint32_t ws) {
     return ws == SU_RENDER_WINDOW_NONE ? NULL : "";
 }
 
-#if !defined(_WIN32)
+static const char *window_system_name(uint32_t ws) {
+    static const char *const names[] = {"Win32", "Wayland", "X11", "Android"};
+    return names[ws <= SU_RENDER_WINDOW_ANDROID ? ws : 0u];
+}
+
+static uint32_t desc_window_system(const SuRenderDesc *d) {
+    return d->struct_size == sizeof *d ? d->window_system : SU_RENDER_WINDOW_NONE;
+}
+
+/* Size fields and window handles, for su_render_create and su_render_surface_attach. */
+static int desc_valid(const SuRenderDesc *d) {
+    uint32_t ws;
+    if (d->struct_size != sizeof *d && d->struct_size != SU_RENDER_DESC_V2_SIZE && d->struct_size != SU_RENDER_DESC_V1_SIZE) {
+        return 0;
+    }
+    ws = desc_window_system(d);
+    return !((ws != SU_RENDER_WINDOW_NONE && d->hwnd != NULL) || ws > SU_RENDER_WINDOW_ANDROID ||
+             (ws == SU_RENDER_WINDOW_WAYLAND && (d->window_display == NULL || d->window_surface == NULL)) ||
+             (ws == SU_RENDER_WINDOW_XLIB && (d->window_display == NULL || d->window_id == 0u)) ||
+             (ws == SU_RENDER_WINDOW_ANDROID && d->window_surface == NULL) ||
+             (d->hwnd == NULL && (d->width == 0u || d->height == 0u || d->width > 16384u || d->height > 16384u)));
+}
+
+#if defined(_WIN32)
+static VkResult create_native_surface(SuRenderer *r, const SuRenderDesc *d) {
+    VkWin32SurfaceCreateInfoKHR si;
+    if (r->f.vkCreateWin32SurfaceKHR == NULL) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    si.hinstance = GetModuleHandleW(NULL);
+    si.hwnd = (HWND)d->hwnd;
+    return r->f.vkCreateWin32SurfaceKHR(r->inst, &si, NULL, &r->surface);
+}
+#elif defined(__ANDROID__)
+static VkResult create_native_surface(SuRenderer *r, const SuRenderDesc *d) {
+    VkAndroidSurfaceCreateInfoKHR si;
+    PFN_vkCreateAndroidSurfaceKHR fn = (PFN_vkCreateAndroidSurfaceKHR)r->f.vkCreateAndroidSurfaceKHR;
+    if (fn == NULL) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    si.window = (struct ANativeWindow *)d->window_surface;
+    return fn(r->inst, &si, NULL, &r->surface);
+}
+#else
 static VkResult create_native_surface(SuRenderer *r, const SuRenderDesc *d) {
     if (r->window_system == SU_RENDER_WINDOW_WAYLAND) {
         VkWaylandSurfaceCreateInfoKHR si;
@@ -3233,6 +3471,10 @@ static void outdoor_features(SuRenderer *r, const VkPhysicalDeviceFeatures *have
     h.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     memset(&q, 0, sizeof q);
     q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    if (r->props.apiVersion < VK_API_VERSION_1_2 || r->f.instance_version < VK_API_VERSION_1_2) {
+        snprintf(r->outdoor_missing, sizeof r->outdoor_missing, "Vulkan 1.2");
+        return;
+    }
     q.pNext = &h;
     r->f.vkGetPhysicalDeviceFeatures2(r->pd, &q);
     if (!have->multiDrawIndirect) miss = "multi-draw indirect";
@@ -3262,6 +3504,16 @@ static void outdoor_features(SuRenderer *r, const VkPhysicalDeviceFeatures *have
     want12->descriptorBindingPartiallyBound = VK_TRUE;
     want12->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
     want12->shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+}
+
+static void size_stats(SuRenderer *r) {
+    r->stats.width = r->width;
+    r->stats.height = r->height;
+    r->stats.scene_width = r->scene_w;
+    r->stats.scene_height = r->scene_h;
+    r->stats.output_turns = r->turns;
+    /* tile pass: the colour target; else HDR, distortion offsets, resolved HDR and depth */
+    r->stats.scene_bytes_per_pixel = r->tile_pass ? (r->hdr_format == HDR_FORMAT ? 8u : 4u) : 8u + 16u + 8u + 4u;
 }
 
 uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char message[256]) {
@@ -3294,17 +3546,14 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     if (out == NULL || desc == NULL ||
         (desc->struct_size != sizeof *desc && desc->struct_size != SU_RENDER_DESC_V2_SIZE &&
          desc->struct_size != SU_RENDER_DESC_V1_SIZE) ||
-        (desc->flags & ~(SU_RENDER_FLAG_VALIDATION | SU_RENDER_FLAG_NO_VSYNC)) != 0u) {
+        (desc->flags & ~(SU_RENDER_FLAG_VALIDATION | SU_RENDER_FLAG_NO_VSYNC | SU_RENDER_FLAG_TILE_PASS)) != 0u) {
         if (message != NULL) {
             snprintf(message, 256, "invalid descriptor");
         }
         return SU_E_INVALID_ARGUMENT;
     }
-    ws = desc->struct_size == sizeof *desc ? desc->window_system : SU_RENDER_WINDOW_NONE;
-    if ((ws != SU_RENDER_WINDOW_NONE && desc->hwnd != NULL) || ws > SU_RENDER_WINDOW_XLIB ||
-        (ws == SU_RENDER_WINDOW_WAYLAND && (desc->window_display == NULL || desc->window_surface == NULL)) ||
-        (ws == SU_RENDER_WINDOW_XLIB && (desc->window_display == NULL || desc->window_id == 0u)) ||
-        (desc->hwnd == NULL && (desc->width == 0u || desc->height == 0u || desc->width > 16384u || desc->height > 16384u))) {
+    ws = desc_window_system(desc);
+    if (!desc_valid(desc)) {
         if (message != NULL) {
             snprintf(message, 256, "invalid descriptor (window handles or size)");
         }
@@ -3315,7 +3564,7 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     if (surface_ext != NULL && surface_ext[0] == '\0') {
         if (message != NULL) {
             snprintf(message, 256, "%s",
-                     desc->hwnd != NULL ? "an HWND is a Windows window; this build presents to Wayland or X11 (window_system)"
+                     desc->hwnd != NULL ? "an HWND is a Windows window; this build presents to a window_system"
                                         : "window_system is not supported on this platform; use an HWND or offscreen");
         }
         return SU_E_UNSUPPORTED_METHOD;
@@ -3330,6 +3579,8 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     r->flags = desc->flags;
     r->want_width = r->width = desc->width;
     r->want_height = r->height = desc->height;
+    r->scale = 1.0f;
+    r->tile_pass = (desc->flags & SU_RENDER_FLAG_TILE_PASS) != 0u;
     r->max_instances = desc->max_instances != 0u ? desc->max_instances : DEFAULT_INSTANCES;
     r->max_lines = desc->max_line_vertices != 0u ? desc->max_line_vertices : DEFAULT_LINE_VERTICES;
     r->budget = DESC_FIELD(desc, upload_budget_bytes, DEFAULT_UPLOAD_BUDGET);
@@ -3367,24 +3618,10 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
                        &r->messenger, message)) {
         return create_fail(r, SU_E_UNSUPPORTED_METHOD, NULL, "");
     }
-#if defined(_WIN32)
-    if (!r->offscreen) {
-        VkWin32SurfaceCreateInfoKHR si;
-        memset(&si, 0, sizeof si);
-        si.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-        si.hinstance = GetModuleHandleW(NULL);
-        si.hwnd = (HWND)desc->hwnd;
-        if (r->f.vkCreateWin32SurfaceKHR == NULL ||
-            (vr = r->f.vkCreateWin32SurfaceKHR(r->inst, &si, NULL, &r->surface)) != VK_SUCCESS) {
-            return create_fail(r, SU_E_IO, message, "the window surface could not be created");
-        }
-    }
-#else
     if (!r->offscreen && (vr = create_native_surface(r, desc)) != VK_SUCCESS) {
         return create_fail(r, SU_E_IO, message, "the %s window surface could not be created (VkResult %d)",
-                           r->window_system == SU_RENDER_WINDOW_WAYLAND ? "Wayland" : "X11", (int)vr);
+                           window_system_name(ws), (int)vr);
     }
-#endif
     if (r->f.vkEnumeratePhysicalDevices(r->inst, &n, pds) < 0 || n == 0u) {
         return create_fail(r, SU_E_UNSUPPORTED_METHOD, message, "no Vulkan physical device");
     }
@@ -3406,6 +3643,7 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     r->f.vkGetPhysicalDeviceFeatures(r->pd, &have);
     r->depth_format = pick_depth(&r->f, r->pd);
     r->shadow_format = pick_shadow_depth(&r->f, r->pd);
+    r->hdr_format = r->tile_pass ? pick_tile_format(r) : HDR_FORMAT;
     memset(&want, 0, sizeof want);
     r->anisotropy = have.samplerAnisotropy == VK_TRUE;
     r->bc = have.textureCompressionBC == VK_TRUE;
@@ -3542,8 +3780,7 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
         return create_fail(r, SU_E_IO, message, "the swapchain could not be created");
     }
     r->stats.present_mode = r->offscreen ? UINT32_MAX : (uint32_t)r->present_mode;
-    r->stats.width = r->width;
-    r->stats.height = r->height;
+    size_stats(r);
     *out = r;
     return SU_OK;
 }
@@ -3574,6 +3811,96 @@ void su_render_resize(SuRenderer *r, uint32_t width, uint32_t height) {
                              caps.currentExtent.width == 0u && caps.currentExtent.height == 0u;
         }
     }
+}
+
+uint32_t su_render_surface_release(SuRenderer *r) {
+    if (r == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (r->offscreen) {
+        return su_rvk_fail(r, SU_E_UNSUPPORTED_METHOD, "an offscreen renderer has no surface");
+    }
+    if (r->surface == VK_NULL_HANDLE) {
+        return SU_OK;
+    }
+    (void)r->f.vkDeviceWaitIdle(r->dev);
+    destroy_targets(r);
+    if (r->swapchain != VK_NULL_HANDLE) {
+        r->f.vkDestroySwapchainKHR(r->dev, r->swapchain, NULL);
+        r->swapchain = VK_NULL_HANDLE;
+    }
+    r->f.vkDestroySurfaceKHR(r->inst, r->surface, NULL);
+    r->surface = VK_NULL_HANDLE;
+    r->surface_lost = 0;
+    r->needs_rebuild = 1;
+    return SU_OK;
+}
+
+uint32_t su_render_surface_attach(SuRenderer *r, const SuRenderDesc *desc) {
+    VkSurfaceFormatKHR fmts[64];
+    VkBool32 present = VK_FALSE;
+    uint32_t n = 64;
+    uint32_t i;
+    VkResult vr;
+    if (r == NULL || desc == NULL || !desc_valid(desc)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (r->offscreen) {
+        return su_rvk_fail(r, SU_E_UNSUPPORTED_METHOD, "an offscreen renderer has no surface");
+    }
+    if (r->surface != VK_NULL_HANDLE) {
+        return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "a surface is attached; release it first");
+    }
+    if (desc_window_system(desc) != r->window_system || (desc->hwnd != NULL) != (r->hwnd != NULL)) {
+        return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "the window belongs to another window system");
+    }
+    vr = create_native_surface(r, desc);
+    if (vr != VK_SUCCESS) {
+        r->surface = VK_NULL_HANDLE;
+        return su_rvk_fail(r, SU_E_IO, "the %s window surface could not be created (VkResult %d)",
+                           window_system_name(r->window_system), (int)vr);
+    }
+    (void)r->f.vkGetPhysicalDeviceSurfaceSupportKHR(r->pd, r->family, r->surface, &present);
+    if (r->f.vkGetPhysicalDeviceSurfaceFormatsKHR(r->pd, r->surface, &n, fmts) < 0) {
+        n = 0;
+    }
+    for (i = 0; i < n && fmts[i].format != r->color_format; i++) {
+    }
+    if (!present || i == n) {
+        (void)su_render_surface_release(r);
+        return su_rvk_fail(r, SU_E_UNSUPPORTED_METHOD, "the device cannot present to this window%s",
+                           present ? " in the renderer's colour format" : "");
+    }
+    r->hwnd = desc->hwnd;
+    r->want_width = r->width = desc->width;
+    r->want_height = r->height = desc->height;
+    r->paused = r->paused_auto = 0;
+    if (make_swapchain(r) == 0) {
+        (void)su_render_surface_release(r);
+        return su_rvk_fail(r, SU_E_IO, "the swapchain could not be created");
+    }
+    r->stats.present_mode = (uint32_t)r->present_mode;
+    r->stats.swapchain_recreations++;
+    size_stats(r);
+    return SU_OK;
+}
+
+uint32_t su_render_set_scale(SuRenderer *r, float scale) {
+    if (r == NULL || !(scale >= 0.25f && scale <= 1.0f)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (scale != r->scale) {
+        r->scale = scale;
+        r->needs_scene = 1;
+    }
+    return SU_OK;
+}
+
+void su_rvk_test_turns(SuRenderer *r, uint32_t turns) {
+    (void)r->f.vkDeviceWaitIdle(r->dev);
+    destroy_targets(r);
+    r->turns = turns & 3u;
+    (void)make_offscreen_targets(r);
 }
 
 uint32_t su_render_stats(const SuRenderer *r, SuRenderStats *out) {
@@ -3686,16 +4013,16 @@ static int cmp_fx_quads(const void *a, const void *b) {
     return x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
-static void viewport(SuRenderer *r, VkCommandBuffer cmd) {
+static void viewport(SuRenderer *r, VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     VkViewport vpt;
     VkRect2D sc;
     memset(&vpt, 0, sizeof vpt);
-    vpt.width = (float)r->width;
-    vpt.height = (float)r->height;
+    vpt.width = (float)width;
+    vpt.height = (float)height;
     vpt.maxDepth = 1.0f;
     memset(&sc, 0, sizeof sc);
-    sc.extent.width = r->width;
-    sc.extent.height = r->height;
+    sc.extent.width = width;
+    sc.extent.height = height;
     r->f.vkCmdSetViewport(cmd, 0, 1, &vpt);
     r->f.vkCmdSetScissor(cmd, 0, 1, &sc);
 }
@@ -3752,6 +4079,36 @@ static int prepare_skin_ssbo(SuRenderer *r, Frame *fr, const SuRenderFrameDesc *
     return 1;
 }
 
+/* The swapchain call that found the surface gone. On Android that is the app being sent to the background before the
+ * host heard of it, so the frame is skipped and the surface released; elsewhere it is an error. */
+static uint32_t surface_gone(SuRenderer *r) {
+    if (r->window_system != SU_RENDER_WINDOW_ANDROID) {
+        r->surface_lost = 0;
+        return su_rvk_fail(r, SU_E_IO, "the window surface was lost");
+    }
+    (void)su_render_surface_release(r);
+    return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "the window surface is gone; frames continue with su_render_surface_attach");
+}
+
+/* VK_SUBOPTIMAL_KHR asks for a new swapchain, except on Android, which repeats it for every frame of a swapchain that
+ * the compositor turns itself: there only a new size or a new display rotation counts. */
+static int suboptimal_rebuild(SuRenderer *r) {
+    VkSurfaceCapabilitiesKHR caps;
+    uint32_t turns;
+    if (r->window_system != SU_RENDER_WINDOW_ANDROID) {
+        return 1;
+    }
+    if (r->f.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(r->pd, r->surface, &caps) != VK_SUCCESS) {
+        return 1;
+    }
+    turns = (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) != 0    ? 1u
+            : (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) != 0 ? 2u
+            : (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) != 0 ? 3u
+                                                                                      : 0u;
+    return caps.currentExtent.width != r->width || caps.currentExtent.height != r->height ||
+           (!r->no_turn && turns != r->turns);
+}
+
 static uint32_t render(SuRenderer *r, const FrameIn *in) {
     Frame *fr;
     double t0;
@@ -3787,6 +4144,13 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     VkCommandBuffer cmd;
 
     t0 = su_rvk_now_ms();
+    if (!r->offscreen && r->surface == VK_NULL_HANDLE) {
+        return SU_E_RESOURCE_LIMIT; /* su_render_surface_release: nothing to draw to */
+    }
+    if (in->outdoor != NULL && !r->no_turn) {
+        r->no_turn = 1; /* the outdoor scene's own output pass does not turn the picture */
+        r->needs_rebuild |= r->turns != 0u;
+    }
     if (in->shadow_size != 0u && (in->shadow_size != r->shadow_size || in->shadow_layers != r->shadow_layers)) {
         /* first use or a new size: no submitted frame may still sample the old map */
         (void)r->f.vkDeviceWaitIdle(r->dev);
@@ -3813,9 +4177,18 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
             return SU_E_RESOURCE_LIMIT;
         }
         if (s == 0) {
-            return su_rvk_fail(r, SU_E_IO, "the swapchain could not be recreated");
+            return r->surface_lost ? surface_gone(r) : su_rvk_fail(r, SU_E_IO, "the swapchain could not be recreated");
         }
         r->stats.swapchain_recreations++;
+    }
+    if (r->needs_scene) {
+        (void)r->f.vkDeviceWaitIdle(r->dev);
+        destroy_scene_targets(r);
+        if (!make_scene_targets(r)) {
+            destroy_scene_targets(r);
+            r->needs_scene = 1;
+            return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "device memory for the scene targets");
+        }
     }
     fr = &r->frames[r->frame_slot];
     cmd = fr->cmd;
@@ -3849,11 +4222,14 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
             r->needs_rebuild = 1;
             return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "swapchain out of date; recreated on the next frame");
         }
+        if (vr == VK_ERROR_SURFACE_LOST_KHR) {
+            return surface_gone(r);
+        }
         if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
             return su_rvk_fail(r, SU_E_IO, "vkAcquireNextImageKHR failed (VkResult %d)", (int)vr);
         }
         if (vr == VK_SUBOPTIMAL_KHR) {
-            r->needs_rebuild = 1;
+            r->needs_rebuild |= suboptimal_rebuild(r);
         }
     }
     r->stats.wait_ms = su_rvk_now_ms() - tw;
@@ -3896,7 +4272,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         count -= count % 3u;
         if ((bt->distortion.mode == SU_DISTORT_NONE && bt->texture == 0u && bt->layers.textures[0] == 0u) ||
             !su_rvk_fx_layers_valid(&bt->layers) || !su_rvk_distortion_valid(&bt->distortion) ||
-            count == 0u || first % 3u != 0u ||
+            (r->tile_pass && bt->distortion.mode != SU_DISTORT_NONE) || count == 0u || first % 3u != 0u ||
             bt->blend > SU_FX_BLEND_PREMUL || n_batches >= r->max_fx_batches) {
             skipped++;
             continue;
@@ -4101,12 +4477,12 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rp.renderPass = r->scene_pass;
     rp.framebuffer = r->hdr_fb;
-    rp.renderArea.extent.width = r->width;
-    rp.renderArea.extent.height = r->height;
-    rp.clearValueCount = 4;
+    rp.renderArea.extent.width = r->scene_w;
+    rp.renderArea.extent.height = r->scene_h;
+    rp.clearValueCount = r->tile_pass ? 2u : 4u;
     rp.pClearValues = clear;
     r->f.vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    viewport(r, cmd);
+    viewport(r, cmd, r->scene_w, r->scene_h);
     r->stats.draws = 0;
     r->f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->scene_layout, 0, 1, &fr->frame_set, 0, NULL);
     if (in->sky && sky_set != VK_NULL_HANDLE) {
@@ -4182,7 +4558,8 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     }
     r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     r->stats.fx_batches_skipped = 0;
-    {
+    r->stats.distortion_draws = 0;
+    if (!r->tile_pass) { /* the tile pass goes straight to what blends */
         uint32_t before = r->stats.draws;
         if (n_items > 0u) su_rvk_scene_draw(r, fr, cmd, n_items, 3, in->scene);
         for (i = 0; i < n_fxb; i++) {
@@ -4198,11 +4575,12 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         }
         r->stats.distortion_draws = r->stats.draws - before;
     }
-    r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
-    {
+    if (!r->tile_pass) {
         float lod = 0.0f;
-        PostPush push = {{0}};
+        PostPush push;
         VkDescriptorSet sets[2];
+        memset(&push, 0, sizeof push);
+        r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
         sets[0] = r->distortion_resolve_set;
         sets[1] = su_rvk_env_set(r, in->scene != NULL ? in->scene->distortion_cube : 0u,
             in->scene != NULL ? in->scene->distortion_cube_intensity : 0.0f, &lod, &push.p[0]);
@@ -4212,8 +4590,8 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         r->f.vkCmdPushConstants(cmd, r->distortion_resolve_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
         r->f.vkCmdDraw(cmd, 3, 1, 0, 0);
         r->stats.draws++;
+        r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     }
-    r->f.vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     if (n_items > 0u) {
         su_rvk_scene_draw(r, fr, cmd, n_items, 2, in->scene);
     }
@@ -4258,7 +4636,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
             VkRect2D rect;
             const SuHazeVolume *volume = &in->scene->haze[i];
             if (volume->density == 0.0f || !su_haze_prepare(volume, in->scene->camera.pos, &push)) continue;
-            if (!haze_scissor(volume, in, r->width, r->height, &rect)) continue;
+            if (!haze_scissor(volume, in, r->scene_w, r->scene_h, &rect)) continue;
             r->f.vkCmdSetScissor(cmd, 0, 1, &rect);
             r->f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->haze_pipe[volume->blend]);
             r->f.vkCmdPushConstants(cmd, r->haze_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
@@ -4266,7 +4644,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
             r->stats.draws++;
             r->stats.haze_volumes_drawn++;
         }
-        viewport(r, cmd);
+        viewport(r, cmd, r->scene_w, r->scene_h);
     }
     su_rvk_flames(r, fr, cmd, in->scene);
     r->f.vkCmdEndRenderPass(cmd);
@@ -4290,8 +4668,8 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
             /* k < bloom_count: downsample level k; then upsample levels lv - 2 down to 0 */
             int down = k < r->bloom_count;
             uint32_t lvl = down ? k : lv - 2u - (k - r->bloom_count);
-            uint32_t bw = (r->width / 2u) >> lvl;
-            uint32_t bh = (r->height / 2u) >> lvl;
+            uint32_t bw = (r->scene_w / 2u) >> lvl;
+            uint32_t bh = (r->scene_h / 2u) >> lvl;
             BloomPush bp;
             VkViewport vpt;
             VkRect2D sc;
@@ -4344,16 +4722,18 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
 output_pass:
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rp.renderArea.extent.width = r->width;
-    rp.renderArea.extent.height = r->height;
+    rp.renderArea.extent.width = r->phys_w;
+    rp.renderArea.extent.height = r->phys_h;
     rp.renderPass = r->post_pass;
     rp.framebuffer = r->fbs[r->offscreen ? 0u : image];
     rp.clearValueCount = 0;
     rp.pClearValues = NULL;
     r->f.vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    viewport(r, cmd);
+    viewport(r, cmd, r->phys_w, r->phys_h);
     {
         PostPush pp;
+        memset(&pp, 0, sizeof pp);
+        turn_push(r, pp.rot);
         pp.p[0] = in->exposure;
         pp.p[1] = (float)in->tonemap + (in->output_alpha ? 2.0f : 0.0f);
         pp.p[2] = 1.0f / (float)r->width;
@@ -4363,6 +4743,7 @@ output_pass:
         } else if (r->stats.bloom_levels_active != 0u) {
             BloomPush bp;
             memset(&bp, 0, sizeof bp);
+            turn_push(r, bp.rot);
             bp.a[0] = in->exposure;
             bp.a[1] = pp.p[1];
             bp.a[2] = (in->post.flags & SU_POST_BLOOM) != 0u && in->post.bloom_intensity > 0.0f
@@ -4447,6 +4828,7 @@ output_pass:
                     sc.extent.width = r->width;
                     sc.extent.height = r->height;
                 }
+                sc = turn_rect(r, sc);
                 if (bt->texture == 0u) {
                     pipe = r->hud_pipe;
                     set = r->font_set;
@@ -4502,8 +4884,8 @@ output_pass:
         memset(&copy, 0, sizeof copy);
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy.imageSubresource.layerCount = 1;
-        copy.imageExtent.width = r->width;
-        copy.imageExtent.height = r->height;
+        copy.imageExtent.width = r->phys_w;
+        copy.imageExtent.height = r->phys_h;
         copy.imageExtent.depth = 1;
         /* The readback buffer is shared by the frames in flight: the previous frame's copy into it (and any host
          * read, which su_render_readback orders with a device wait) completes before this one writes. */
@@ -4553,8 +4935,13 @@ output_pass:
         tp = su_rvk_now_ms();
         vr = r->f.vkQueuePresentKHR(r->queue, &pi);
         r->stats.present_ms = su_rvk_now_ms() - tp;
-        if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
+        if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
             r->needs_rebuild = 1;
+        } else if (vr == VK_SUBOPTIMAL_KHR) {
+            r->needs_rebuild |= suboptimal_rebuild(r);
+        } else if (vr == VK_ERROR_SURFACE_LOST_KHR) {
+            r->frame_slot = (r->frame_slot + 1u) % FRAMES_IN_FLIGHT;
+            return surface_gone(r);
         } else if (vr != VK_SUCCESS) {
             return su_rvk_fail(r, SU_E_IO, "vkQueuePresentKHR failed (VkResult %d)", (int)vr);
         }
@@ -4570,8 +4957,7 @@ output_pass:
     r->stats.fx_sort_draws = n_sort_draws;
     r->stats.fx_batches_skipped += skipped;
     r->stats.hud_vertices = n_hud;
-    r->stats.width = r->width;
-    r->stats.height = r->height;
+    size_stats(r);
     r->stats.cpu_ms = su_rvk_now_ms() - t0 - r->stats.wait_ms - r->stats.present_ms;
     return SU_OK;
 }
@@ -4711,6 +5097,7 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
         (uint64_t)f->skin_matrix_count * sizeof(SuMat4f) > r->props.limits.maxStorageBufferRange ||
         !isfinite(f->distortion_cube_intensity) || f->distortion_cube_intensity < 0.0f ||
         f->output_alpha > SU_RENDER_OUTPUT_ALPHA_PREMULTIPLIED ||
+        (r->tile_pass && f->output_alpha != SU_RENDER_OUTPUT_ALPHA_OPAQUE) ||
         !isfinite(f->time_seconds) || !(f->camera.fov_y > 0.0f && f->camera.fov_y < 3.1f) || !(f->camera.near_z > 0.0f)) {
         return SU_E_INVALID_ARGUMENT;
     }

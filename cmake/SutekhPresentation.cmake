@@ -370,6 +370,16 @@ if(NOT SUTEKH_VULKAN_INCLUDE STREQUAL "")
     sutekh_apply_warnings(test_render_skinning)
     add_test(NAME render_skinning COMMAND test_render_skinning)
     set_tests_properties(render_skinning PROPERTIES SKIP_RETURN_CODE 77)
+    # Turned output, render scale, the tile pass and a released window surface; skipped (77) without a usable device.
+    add_executable(test_render_mobile tests/render/test_render_mobile.c)
+    target_link_libraries(test_render_mobile PRIVATE su_render su_asset)
+    target_include_directories(test_render_mobile PRIVATE src "${SUTEKH_VULKAN_INCLUDE}")
+    if(NOT WIN32)
+        target_link_libraries(test_render_mobile PRIVATE m)
+    endif()
+    sutekh_apply_warnings(test_render_mobile)
+    add_test(NAME render_mobile COMMAND test_render_mobile)
+    set_tests_properties(render_mobile PROPERTIES SKIP_RETURN_CODE 77)
     if(TARGET su_window AND NOT WIN32)
         # Window and swapchain on the session's display, and under Xvfb when it is installed; skipped (77) with
         # the reason when there is no display, no SDL3 library or no Vulkan device that can present.

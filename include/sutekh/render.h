@@ -9,8 +9,9 @@
  *   - Portable helpers (no GPU): vector/matrix math for cameras (Vulkan clip space: y down, depth 0..1),
  *     a chase camera and a free camera, interpolation, procedural meshes (box, sphere, arrow ship), and a
  *     debug-line builder (lines, vectors, planes, ellipses, boxes, axes).
- *   - The renderer: Vulkan 1.2 or later, loaded at run time (no link-time dependency on a Vulkan library), a
- *     window swapchain (a Win32 HWND, or a Wayland or X11 (Xlib) window on Linux) or an offscreen target with readback, instanced meshes, depth, debug lines, and CPU
+ *   - The renderer: Vulkan 1.1 or later (outdoor scenes: 1.2), loaded at run time (no link-time dependency on a
+ *     Vulkan library), a window swapchain (a Win32 HWND, a Wayland or X11 (Xlib) window on Linux, or an
+ *     ANativeWindow on Android) or an offscreen target with readback, instanced meshes, depth, debug lines, and CPU
  *     and GPU frame times (timestamp queries when the queue supports them). Without Vulkan every call fails with
  *     a status and a plain-language reason; nothing crashes.
  *
@@ -33,7 +34,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 18u
+#define SU_RENDER_API_VERSION 19u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -511,12 +512,18 @@ typedef struct SuRenderDeviceInfo {
 } SuRenderDeviceInfo;
 
 /* Lists the Vulkan physical devices. *count receives the number found (all of them, even beyond cap).
- * SU_E_UNSUPPORTED_METHOD when no Vulkan loader or no Vulkan 1.2 instance is available; message (optional, 256
+ * SU_E_UNSUPPORTED_METHOD when no Vulkan loader or no Vulkan 1.1 instance is available; message (optional, 256
  * bytes) says why. */
 SU_RENDER_API uint32_t su_render_enumerate(SuRenderDeviceInfo *out, uint32_t cap, uint32_t *count, char message[256]);
 
 #define SU_RENDER_FLAG_VALIDATION 0x1u   /* enable VK_LAYER_KHRONOS_validation when installed; errors are counted */
 #define SU_RENDER_FLAG_NO_VSYNC 0x2u     /* prefer MAILBOX, then IMMEDIATE, over FIFO */
+/* API 19, for tile-based (phone) GPUs: the scene is drawn straight into one colour target, 32 bits per pixel where
+ * the device can (B10G11R11), and depth never leaves the tile memory. That writes 4 to 8 bytes per pixel to memory
+ * instead of 36. Two things are not drawn: distortion (batches, materials and its cube reflection) and the
+ * premultiplied output alpha (SU_RENDER_OUTPUT_ALPHA_PREMULTIPLIED is refused). Everything else looks the same up to
+ * the rounding of the smaller colour format. Outdoor scenes have their own passes and are not affected. */
+#define SU_RENDER_FLAG_TILE_PASS 0x4u
 
 typedef struct SuRenderDesc {
     uint32_t struct_size;          /* sizeof(SuRenderDesc), SU_RENDER_DESC_V2_SIZE (API 11 and earlier: no
@@ -540,7 +547,7 @@ typedef struct SuRenderDesc {
      * struct_size == sizeof(SuRenderDesc); SU_RENDER_DESC_V2_SIZE is the size of API 11 and earlier. ---- */
     uint32_t window_system;        /* SU_RENDER_WINDOW_*; NONE: hwnd, or offscreen when hwnd is NULL */
     void *window_display;          /* WAYLAND: struct wl_display *; XLIB: Display * */
-    void *window_surface;          /* WAYLAND: struct wl_surface *; XLIB: unused (NULL) */
+    void *window_surface;          /* WAYLAND: struct wl_surface *; ANDROID: ANativeWindow *; XLIB: unused (NULL) */
     uint64_t window_id;            /* XLIB: the Window (an X11 XID); WAYLAND: unused (0) */
     uint32_t acquire_timeout_us;   /* window targets: longest wait for a swapchain image, in microseconds; 0 = 50000.
                                     * A frame whose image does not arrive in time is skipped (SU_E_RESOURCE_LIMIT;
@@ -557,12 +564,13 @@ typedef struct SuRenderDesc {
     ((uint32_t)((offsetof(SuRenderDesc, window_system) + sizeof(void *) - 1u) / sizeof(void *) * sizeof(void *)))
 
 /* Native window systems of SuRenderDesc.window_system (Linux and other non-Windows builds; on Windows only NONE).
- * The window stays owned by the caller and must outlive the renderer. sutekh/window.h creates one and fills these
+ * The window stays owned by the caller and must outlive the renderer (on Android: until su_render_surface_release). sutekh/window.h creates one and fills these
  * fields (su_window_render_desc). With a window whose surface does not report its size (Wayland), the size comes
  * from SuRenderDesc.width/height and later su_render_resize calls, in pixels. */
 #define SU_RENDER_WINDOW_NONE 0u
 #define SU_RENDER_WINDOW_WAYLAND 1u        /* VK_KHR_wayland_surface */
 #define SU_RENDER_WINDOW_XLIB 2u           /* VK_KHR_xlib_surface (also XWayland) */
+#define SU_RENDER_WINDOW_ANDROID 3u        /* API 19: VK_KHR_android_surface; window_surface is the ANativeWindow */
 
 /* Creates the renderer. SU_E_UNSUPPORTED_METHOD without a usable Vulkan device (message says why), or for a window
  * system this build or the Vulkan loader does not support (for example an HWND outside Windows, or no
@@ -581,6 +589,28 @@ SU_RENDER_API uint32_t su_render_device(const SuRenderer *r, SuRenderDeviceInfo 
  * a Wayland surface, which reports none; a failed capabilities query) waits for the host's non-zero size. API 12:
  * the pause is explicit; before, a zero size only waited for the surface extent to become non-zero. */
 SU_RENDER_API void su_render_resize(SuRenderer *r, uint32_t width, uint32_t height);
+
+/* ---- API 19: a window whose native surface comes and goes (Android) ----
+ *
+ * Android takes the native window away when the app leaves the screen and gives a new one when it returns, while the
+ * app keeps running. su_render_surface_release waits for the device and frees the swapchain, the surface and every
+ * window-sized target (tens of megabytes that a backgrounded app should not hold); meshes, textures, materials and
+ * pipelines stay. Frame calls then return SU_E_RESOURCE_LIMIT and draw nothing. su_render_surface_attach continues
+ * on the window desc names (window_system, window_display, window_surface, window_id or hwnd, and width/height; the
+ * rest of desc is ignored), which must be of the same window system as at creation. On Android, a frame call that
+ * finds the surface already gone does the release itself and returns SU_E_RESOURCE_LIMIT.
+ *
+ * SU_E_INVALID_ARGUMENT: attach while a surface is attached, or a bad descriptor. SU_E_UNSUPPORTED_METHOD: an offscreen
+ * renderer, or a window the device cannot present to in the renderer's colour format. SU_E_IO: the platform refused
+ * the surface; the renderer stays without one and attach can be tried again. */
+SU_RENDER_API uint32_t su_render_surface_release(SuRenderer *r);
+SU_RENDER_API uint32_t su_render_surface_attach(SuRenderer *r, const SuRenderDesc *desc);
+
+/* API 19: draws the scene (not the HUD) at scale times the output size, 0.25 to 1, and enlarges it with linear
+ * filtering: the first thing to lower on a phone that gets hot or misses its frame rate. 1 = every pixel, as before.
+ * The targets are rebuilt by the next frame call, which waits for the device, so change it in steps, not every frame.
+ * Outdoor scenes use their own SuOutdoorDesc.render_scale. SU_E_INVALID_ARGUMENT outside the range. */
+SU_RENDER_API uint32_t su_render_set_scale(SuRenderer *r, float scale);
 
 /* ---- GPU resources: asynchronous upload, generational handles, deferred retirement ----
  *
@@ -1205,6 +1235,11 @@ typedef struct SuRenderStats {
     uint32_t hud_batches_skipped;
     uint32_t sprites_2d_drawn;         /* instances submitted in sprite draws */
     uint32_t sprite_2d_draws;          /* instanced Vulkan draws, also included in draws */
+    /* ---- API 19 ---- */
+    uint32_t scene_width, scene_height; /* pixels the scene was drawn at (su_render_set_scale) */
+    uint32_t output_turns;             /* clockwise quarter turns the output is stored with, because the display is
+                                        * turned (Android); the picture and every coordinate stay upright */
+    uint32_t scene_bytes_per_pixel;    /* what the scene pass writes to memory per scene pixel */
 } SuRenderStats;
 
 /* Draws one debug frame: instances (any order; sorted by mesh internally) and line-list vertices with the given
