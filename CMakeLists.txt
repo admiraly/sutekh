@@ -883,6 +883,38 @@ if(SUTEKH_BUILD_TESTS)
     add_test(NAME net_peers COMMAND test_net_peers WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif() # SUTEKH_BUILD_TESTS
 # ---- END UDP peer session ----
+# ---- BEGIN app services (include/sutekh/app.h, http.h): storage, packaged files, device, pacing, HTTPS ----
+# Host-side; su_agent and the core never link to it. On Android it needs SDL's activity in the same app at run time.
+add_library(su_app STATIC src/app/su_app.c src/app/su_file.c src/app/su_jni.c src/app/su_http.c
+    src/app/su_http_windows.c src/app/su_http_android.c)
+target_include_directories(su_app PUBLIC "${SUTEKH_CONTRACT_INCLUDE}" PRIVATE src)
+target_link_libraries(su_app PRIVATE su_platform su_util ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(su_app PRIVATE shell32 winhttp)
+else()
+    target_link_libraries(su_app PRIVATE m)
+endif()
+if(ANDROID)
+    target_link_libraries(su_app PRIVATE android log)
+endif()
+sutekh_apply_warnings(su_app)
+if(SUTEKH_BUILD_TESTS)
+    add_executable(test_app tests/app/test_app.c)
+    target_include_directories(test_app PRIVATE src)
+    target_link_libraries(test_app PRIVATE su_app su_platform)
+    sutekh_apply_warnings(test_app)
+    add_executable(test_http tests/app/test_http.c)
+    target_include_directories(test_http PRIVATE src)
+    target_link_libraries(test_http PRIVATE su_app su_platform su_util)
+    sutekh_apply_warnings(test_http)
+    if(NOT ANDROID) # there it needs a running app: examples/mobile
+        add_test(NAME app COMMAND test_app)
+        add_test(NAME app_http COMMAND ${SUTEKH_PYTHON} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/test_http.py"
+                 $<TARGET_FILE:test_http>)
+        set_tests_properties(app_http PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
+endif() # SUTEKH_BUILD_TESTS
+# ---- END app services ----
 include(cmake/SutekhPublic.cmake)
 # Sanitizer builds only: the documented worker environment (cmake/SutekhSanitizers.cmake). Deferred so it runs
 # after every test, including those registered by earlier deferred calls (cmake/SutekhNumeric3D.cmake).

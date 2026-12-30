@@ -12,7 +12,7 @@ set(_sutekh_public_libraries
     nav2d su_nav2d                    # nav2d.h (registered host profile)
     host_shared sutekh_host           # the same API as a shared library (defines SUTEKH_HOST_DLL for its users)
     input su_input                    # input.h
-    window su_window                  # window.h (Linux; SDL3 opened at run time)
+    window su_window                  # window.h (SDL3 opened at run time)
     render su_render                  # render.h (Vulkan loader opened at run time)
     render_util su_render_util        # portable render helpers (render.h math, haze, lights, particles)
     ui su_ui                          # ui.h (Clay-backed host UI, optional)
@@ -23,7 +23,8 @@ set(_sutekh_public_libraries
     audio_offline su_audio_offline    # audio_offline.h
     audio_inspect su_audio_inspect    # audio_inspect.h
     audio_system su_audio_system      # audio_system.h
-    net su_net)                       # net.h (host-side UDP peer session)
+    net su_net                        # net.h (host-side UDP peer session)
+    app su_app)                       # app.h, http.h (storage, packaged files, device, pacing, HTTPS)
 set(_sutekh_public "")
 while(_sutekh_public_libraries)
     list(POP_FRONT _sutekh_public_libraries _sutekh_alias _sutekh_target)
