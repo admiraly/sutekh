@@ -36,6 +36,7 @@ jobs:
         run: |
           python -I tests/tools/test_validate_pack.py
           python -I tests/tools/test_scan_sanitizer_logs.py
+          python -I tests/tools/test_android_package.py
       # The broker runs on Linux only: tools/broker/broker.py imports fcntl and resource and
       # relies on POSIX process groups (start_new_session, killpg) and RLIMIT_AS, none of which
       # exist on Windows. Porting it is a feature, not a fix, so this step stays Linux-only.
