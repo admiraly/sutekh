@@ -474,13 +474,45 @@ static VkFormat vk_format(uint32_t f) {
     case SU_TEX_BC6H_UF16: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
     case SU_TEX_BC6H_SF16: return VK_FORMAT_BC6H_SFLOAT_BLOCK;
     case SU_TEX_RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case SU_TEX_ASTC_4X4_UNORM: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+    case SU_TEX_ASTC_4X4_SRGB: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    case SU_TEX_ASTC_6X6_UNORM: return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+    case SU_TEX_ASTC_6X6_SRGB: return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+    case SU_TEX_ASTC_4X4_NORMAL: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     case TEXFMT_ENV: return VK_FORMAT_R16G16B16A16_SFLOAT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
 
-static int is_bc(uint32_t f) {
-    return (f >= SU_TEX_BC1_UNORM && f <= SU_TEX_BC7_SRGB) || (f >= SU_TEX_BC2_UNORM && f <= SU_TEX_BC6H_SF16);
+static uint32_t block_side(uint32_t f) {
+    return f == TEXFMT_ENV ? 1u : su_asset_texture_block(f);
+}
+
+static int is_astc(uint32_t f) {
+    return f >= SU_TEX_ASTC_4X4_UNORM && f <= SU_TEX_ASTC_4X4_NORMAL;
+}
+
+VkFormat su_rvk_texture_format(uint32_t format) {
+    return vk_format(format);
+}
+
+/* 1 when the device samples the format with linear filtering. */
+int su_rvk_can_sample(SuRenderer *r, uint32_t format) {
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                      VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatProperties fp;
+    r->f.vkGetPhysicalDeviceFormatProperties(r->pd, vk_format(format), &fp);
+    return (block_side(format) == 1u || (is_astc(format) ? r->astc : r->bc)) && (fp.optimalTilingFeatures & need) == need;
+}
+
+/* x and y of the normal format are luminance and alpha: the view shows them as red and green. */
+void su_rvk_view_swizzle(uint32_t format, VkComponentMapping *m) {
+    if (format == SU_TEX_ASTC_4X4_NORMAL) {
+        m->r = VK_COMPONENT_SWIZZLE_R;
+        m->g = VK_COMPONENT_SWIZZLE_A;
+        m->b = VK_COMPONENT_SWIZZLE_ZERO;
+        m->a = VK_COMPONENT_SWIZZLE_ONE;
+    }
 }
 
 static uint64_t level_bytes(uint32_t format, uint32_t w, uint32_t h) {
@@ -534,6 +566,7 @@ static int make_texture_image_usage(SuRenderer *r, TexRes *t, VkImageUsageFlags 
     vi.viewType = t->depth > 1u ? VK_IMAGE_VIEW_TYPE_3D :
                   t->layers == 6u ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = t->vkfmt;
+    su_rvk_view_swizzle(t->format, &vi.components);
     vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     vi.subresourceRange.levelCount = t->mips;
     vi.subresourceRange.layerCount = t->layers;
@@ -567,6 +600,33 @@ static int make_cube_set(SuRenderer *r, TexRes *t) {
     return 1;
 }
 
+/* The levels of d as RGBA8 in one allocation, level[] pointing into it; NULL for a format without an 8-bit decoder or
+ * without memory. */
+static uint8_t *unpack_levels(const SuRenderTextureDesc *d, uint32_t layers, const uint8_t **level) {
+    uint64_t total = 0;
+    uint32_t i;
+    uint32_t l;
+    uint8_t *all;
+    uint8_t *p;
+    for (i = 0; i < d->mip_count; i++) {
+        total += (uint64_t)layers * (d->width >> i ? d->width >> i : 1u) * (d->height >> i ? d->height >> i : 1u) * 4u;
+    }
+    p = all = malloc((size_t)total);
+    for (i = 0; all != NULL && i < d->mip_count; i++) {
+        const uint32_t w = d->width >> i ? d->width >> i : 1u;
+        const uint32_t h = d->height >> i ? d->height >> i : 1u;
+        for (l = 0; l < layers; l++) {
+            if (su_asset_texture_decode(d->format, d->mip_data[i * layers + l], w, h, p) != SU_OK) {
+                free(all);
+                return NULL;
+            }
+            level[i * layers + l] = p;
+            p += (size_t)w * h * 4u;
+        }
+    }
+    return all;
+}
+
 static uint32_t texture_create(SuRenderer *r, const SuRenderTextureDesc *d, int internal, SuRenderHandle *out) {
     uint32_t idx = 0;
     uint32_t i;
@@ -576,9 +636,9 @@ static uint32_t texture_create(SuRenderer *r, const SuRenderTextureDesc *d, int 
     uint32_t l;
     Res *s;
     TexRes *t;
-    VkFormatProperties fp;
-    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    uint8_t *unpacked = NULL;
+    const uint8_t *plain_levels[SU_ASSET_MAX_MIPS * 6u];
+    SuRenderTextureDesc plain;
     if (r == NULL || d == NULL || out == NULL || d->mip_data == NULL || d->width == 0u || d->height == 0u ||
         d->width > 16384u || d->height > 16384u || vk_format(d->format) == VK_FORMAT_UNDEFINED || d->mip_count == 0u ||
         (d->flags & ~SU_RENDER_UPLOAD_COPY) != 0u || (d->layers > 1u && (d->layers != 6u || d->width != d->height))) {
@@ -609,6 +669,16 @@ static uint32_t texture_create(SuRenderer *r, const SuRenderTextureDesc *d, int 
     s = &r->res[idx];
     s->internal = (uint8_t)internal;
     t = &s->u.tex;
+    if (!su_rvk_can_sample(r, d->format) && block_side(d->format) > 1u) {
+        unpacked = unpack_levels(d, layers, plain_levels);
+        if (unpacked != NULL) {
+            plain = *d;
+            plain.format = su_asset_texture_is_srgb(d->format) ? SU_TEX_RGBA8_SRGB : SU_TEX_RGBA8_UNORM;
+            plain.mip_data = plain_levels;
+            plain.flags &= ~SU_RENDER_UPLOAD_COPY;
+            d = &plain;
+        }
+    }
     t->format = d->format;
     t->layers = layers;
     t->cube_mips = d->mip_count;
@@ -617,8 +687,8 @@ static uint32_t texture_create(SuRenderer *r, const SuRenderTextureDesc *d, int 
     t->height = d->height;
     t->depth = d->depth > 1u ? d->depth : 1u;
     t->mips = d->mip_count;
-    r->f.vkGetPhysicalDeviceFormatProperties(r->pd, t->vkfmt, &fp);
-    if ((is_bc(d->format) && !r->bc) || (fp.optimalTilingFeatures & need) != need) {
+    if (!su_rvk_can_sample(r, d->format)) {
+        free(unpacked);
         s->state = SU_RENDER_STATE_FAILED;
         (void)su_rvk_fail(r, SU_E_UNSUPPORTED_METHOD, "texture format %s is not sampleable on this device",
                           su_asset_texture_format_name(d->format));
@@ -651,6 +721,7 @@ static uint32_t texture_create(SuRenderer *r, const SuRenderTextureDesc *d, int 
             }
         }
     } else {
+        t->owned = unpacked;
         for (i = 0; i < d->mip_count * layers; i++) {
             t->src[i] = d->mip_data[i];
         }
@@ -771,7 +842,7 @@ static int upload_mesh(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, MeshRes *m
 
 /* Copies whole block rows of the current mips as long as they fit; returns 1 when the texture is complete. */
 static int upload_texture(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, TexRes *t, VkDeviceSize *used) {
-    uint32_t block = is_bc(t->format) ? 4u : 1u;
+    uint32_t block = block_side(t->format);
     if (!t->transitioned) {
         tex_barrier(r, cmd, t, 0);
         t->transitioned = 1;
@@ -1014,11 +1085,6 @@ static VkDescriptorSet write_paint_set(SuRenderer *r, const SuRenderHandle *tex,
     return set;
 }
 
-static int tex_srgb_format(uint32_t f) {
-    return f == SU_TEX_RGBA8_SRGB || f == SU_TEX_BC1_SRGB || f == SU_TEX_BC3_SRGB || f == SU_TEX_BC7_SRGB ||
-           f == SU_TEX_BC2_SRGB;
-}
-
 static int all_finite(const float *v, uint32_t n) {
     uint32_t i;
     for (i = 0; i < n; i++) {
@@ -1091,8 +1157,8 @@ uint32_t su_render_paint_material_create(SuRenderer *r, const SuRenderPaintDesc 
             return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "paint slot %u: unknown texture handle", (unsigned)i);
         }
         if (i == SU_PAINT_SLOT_GLOW) {
-            glow_mask = !tex_srgb_format(x->u.tex.format);
-        } else if (i != SU_PAINT_SLOT_SPECULAR && tex_srgb_format(x->u.tex.format) != need_srgb) {
+            glow_mask = !su_asset_texture_is_srgb(x->u.tex.format);
+        } else if (i != SU_PAINT_SLOT_SPECULAR && su_asset_texture_is_srgb(x->u.tex.format) != need_srgb) {
             return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "paint slot %u needs a %s texture (got %s)", (unsigned)i,
                                need_srgb ? "sRGB" : "linear", su_asset_texture_format_name(x->u.tex.format));
         }
@@ -1333,7 +1399,7 @@ uint32_t su_render_toon_material_create(SuRenderer *r, const SuRenderToonDesc *d
             }
             {
                 int need_srgb = i == SU_ASSET_SLOT_BASE_COLOR || i == SU_ASSET_SLOT_EMISSIVE;
-                if (tex_srgb_format(x->u.tex.format) != need_srgb) {
+                if (su_asset_texture_is_srgb(x->u.tex.format) != need_srgb) {
                     return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "toon material slot %u needs a %s texture", (unsigned)i,
                                        need_srgb ? "sRGB" : "linear");
                 }

@@ -73,6 +73,7 @@ typedef struct ImageSpec {
     int array;                     /* the view is an array even with one layer */
     int each_level;                /* also one view per level */
     int shared;                    /* takes its memory from the texture blocks: never freed on its own */
+    uint32_t picture;              /* SU_TEX_* of a picture from a pack, 0 for others */
 } ImageSpec;
 
 static void image_free(SuOutdoor *o, OdImage *m) {
@@ -148,6 +149,7 @@ static int image_make(SuOutdoor *o, const ImageSpec *s, OdImage *m) {
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = m->img;
     vi.format = s->format;
+    su_rvk_view_swizzle(s->picture, &vi.components);
     vi.viewType = m->d > 1u ? VK_IMAGE_VIEW_TYPE_3D
                             : (m->layers > 1u || s->array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
     vi.subresourceRange.aspectMask =
@@ -324,20 +326,9 @@ static void up_level(Up *u, const OdImage *m, uint32_t layer, uint32_t level, co
     u->o->r->f.vkCmdCopyBufferToImage(u->cmd, u->stage.buf, m->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 }
 
-static VkFormat texture_format(uint32_t f) {
-    switch (f) {
-    case SU_TEX_RGBA8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
-    case SU_TEX_RGBA8_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
-    case SU_TEX_BC1_UNORM: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-    case SU_TEX_BC1_SRGB: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-    case SU_TEX_BC3_UNORM: return VK_FORMAT_BC3_UNORM_BLOCK;
-    case SU_TEX_BC3_SRGB: return VK_FORMAT_BC3_SRGB_BLOCK;
-    case SU_TEX_BC4_UNORM: return VK_FORMAT_BC4_UNORM_BLOCK;
-    case SU_TEX_BC5_UNORM: return VK_FORMAT_BC5_UNORM_BLOCK;
-    case SU_TEX_BC7_UNORM: return VK_FORMAT_BC7_UNORM_BLOCK;
-    case SU_TEX_BC7_SRGB: return VK_FORMAT_BC7_SRGB_BLOCK;
-    default: return VK_FORMAT_UNDEFINED;
-    }
+/* UNDEFINED for what the device cannot sample: outdoor pictures are not unpacked on the CPU, cook them for the device. */
+static VkFormat texture_format(SuOutdoor *o, uint32_t f) {
+    return su_asset_texture_block(f) != 0u && su_rvk_can_sample(o->r, f) ? su_rvk_texture_format(f) : VK_FORMAT_UNDEFINED;
 }
 
 /* ---------- descriptors ---------- */
@@ -1539,7 +1530,8 @@ static uint32_t add_texture(SuOutdoor *o, Up *u, const SuAssetPak *pak, uint64_t
     s.w = t.header->width;
     s.h = t.header->height;
     s.levels = t.header->mip_count;
-    s.format = texture_format(t.header->format);
+    s.format = texture_format(o, t.header->format);
+    s.picture = t.header->format;
     s.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     s.shared = 1;
     if (s.format == VK_FORMAT_UNDEFINED) {
@@ -1849,11 +1841,13 @@ static uint32_t layer_images(SuOutdoor *o, Up *u, const SuOutdoorGround *g, int 
     s.layers = g->layer_count;
     s.array = 1;
     s.levels = first.header->mip_count;
-    s.format = texture_format(first.header->format);
+    s.format = texture_format(o, first.header->format);
+    s.picture = first.header->format;
     s.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     image_free(o, m);
     if (s.format == VK_FORMAT_UNDEFINED || !image_make(o, &s, m) || !u->ok) {
-        return od_fail(o, SU_E_RESOURCE_LIMIT, "device memory for the ground's pictures");
+        return od_fail(o, SU_E_RESOURCE_LIMIT, "the ground's pictures (%s): device memory, or a format it cannot sample",
+                       su_asset_texture_format_name(first.header->format));
     }
     image_layout(o, u->cmd, m, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     for (i = 0; i < g->layer_count; i++) {

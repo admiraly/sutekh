@@ -126,7 +126,8 @@ typedef struct SuAssetSkinMeshView {
     const SuAssetSkinVertex *skin;
 } SuAssetSkinMeshView;
 
-/* Texture formats. BCn are block-compressed 4x4 (BC1/BC4: 8 bytes per block, others 16). */
+/* Texture formats. BCn are block-compressed 4x4 (BC1/BC4: 8 bytes per block, others 16): desktop GPUs. ASTC blocks
+ * are 4x4 or 6x6 texels in 16 bytes: phone GPUs. */
 #define SU_TEX_RGBA8_UNORM 1u
 #define SU_TEX_RGBA8_SRGB 2u
 #define SU_TEX_BC1_UNORM 3u
@@ -142,7 +143,13 @@ typedef struct SuAssetSkinMeshView {
 #define SU_TEX_BC6H_UF16 13u       /* HDR, unsigned half-float RGB, 16 bytes per block */
 #define SU_TEX_BC6H_SF16 14u       /* HDR, signed half-float RGB */
 #define SU_TEX_RGBA16F 15u         /* 8 bytes per texel, linear half floats (BC6H fallback, HDR sprites) */
-#define SU_TEX_FORMAT_COUNT 16u
+#define SU_TEX_ASTC_4X4_UNORM 16u  /* 8 bits per texel */
+#define SU_TEX_ASTC_4X4_SRGB 17u
+#define SU_TEX_ASTC_6X6_UNORM 18u  /* 3.56 bits per texel */
+#define SU_TEX_ASTC_6X6_SRGB 19u
+#define SU_TEX_ASTC_4X4_NORMAL 20u /* two channels, like BC5: the blocks hold x as luminance and y as alpha, each with
+                                    * its own weights; the renderer samples it as (x, y, 0, 1) */
+#define SU_TEX_FORMAT_COUNT 21u
 
 #define SU_ASSET_MAX_MIPS 16u
 
@@ -175,8 +182,27 @@ typedef struct SuAssetTextureView {
  * least-squares refinement for colour), not a quality-tuned one. BC7 is not encoded. */
 uint32_t su_asset_bc_encode(uint32_t format, const uint8_t *rgba, uint32_t width, uint32_t height, uint8_t *out);
 
+/* The same for the ASTC formats: 6x6 is the usual choice for colour, 4x4 for fine detail, SU_TEX_ASTC_4X4_NORMAL for
+ * normal maps (red and green are kept). Alpha is stored where a block has any that is not 255. One build
+ * gives the same bytes for the same image. Offline work: a few seconds per million texels. */
+uint32_t su_asset_astc_encode(uint32_t format, const uint8_t *rgba, uint32_t width, uint32_t height, uint8_t *out);
+
+/* One ASTC block of any 2D size from 4x4 to 12x12 to RGBA8 (block_width * block_height * 4 bytes, rows first). The
+ * whole LDR profile is read; HDR, reserved and malformed blocks give magenta, as on a GPU. srgb selects how an _SRGB
+ * format rounds its colours; they stay sRGB-encoded. SU_E_INVALID_ARGUMENT for a NULL pointer or a bad size. */
+uint32_t su_astc_decode_block(uint32_t block_width, uint32_t block_height, int srgb, const uint8_t block[16], uint8_t *out);
+
+/* One level of any 8-bit format to RGBA8 (width * height * 4 bytes) with the channels a shader would sample; colours
+ * of the _SRGB formats stay sRGB-encoded. SU_E_UNSUPPORTED_METHOD for the half-float formats (sutekh/dds.h has their
+ * decoders). The renderer uses it when a device cannot sample a block format. */
+uint32_t su_asset_texture_decode(uint32_t format, const uint8_t *data, uint32_t width, uint32_t height, uint8_t *rgba);
+
 /* Bytes of one mip level of a format, or 0 for an unknown format. */
 uint64_t su_asset_texture_level_size(uint32_t format, uint32_t width, uint32_t height);
+/* Side of a format's blocks in texels: 1 (uncompressed), 4 or 6; 0 for an unknown format. */
+uint32_t su_asset_texture_block(uint32_t format);
+/* 1 for the _SRGB formats. */
+int su_asset_texture_is_srgb(uint32_t format);
 const char *su_asset_texture_format_name(uint32_t format);
 
 #define SU_ASSET_ALPHA_OPAQUE 0u
@@ -232,7 +258,7 @@ void su_asset_material_default(SuAssetMaterial *m);
  * A version 1 material is plain PBR-lite, exactly as before; a pack of only version 1 materials is unchanged. */
 
 /* Paint texture slots. Colour space is part of the slot and is checked: SRGB slots take *_SRGB texture formats,
- * LINEAR slots take UNORM formats (BC4 / BC5 included). A texture of the wrong kind makes the material (and a pack
+ * LINEAR slots take the others (BC4, BC5 and ASTC_4X4_NORMAL included). A texture of the wrong kind makes the material (and a pack
  * containing it) invalid. The glow slot takes either: its format chooses an sRGB colour map or a linear mask. */
 #define SU_PAINT_SLOT_ALBEDO 0u     /* sRGB   rgb albedo, a coverage */
 #define SU_PAINT_SLOT_NORMAL 1u     /* linear two-channel tangent-space normal (BC5 style: r = x, g = y, z rebuilt) */
@@ -454,6 +480,9 @@ typedef struct SuAssetCookOptions {
 #define SU_ASSET_COOK_BC 0x2u             /* block-compress decoded images: BC1 (BC3 with alpha) for colour, BC1 for
                                            * metallic-roughness and occlusion, BC5 for normal maps (the shader
                                            * rebuilds z); KTX2 data is kept as stored */
+#define SU_ASSET_COOK_ASTC 0x4u           /* the same for phones: ASTC 6x6, and ASTC_4X4_NORMAL for normal maps */
+#define SU_ASSET_COOK_ASTC_4X4 0x8u       /* ASTC 4x4 instead of 6x6: finer, 2.25 times the size. At most one of the
+                                           * three may be set (SU_E_INVALID_ARGUMENT) */
 
 typedef struct SuAssetCookReport {
     uint32_t meshes;           /* mesh resources written (mirrored variants included) */
@@ -474,14 +503,15 @@ typedef struct SuAssetCookReport {
  * has a mesh becomes a model node with its flattened world transform; nodes named "<base>_LOD<n>" are grouped as
  * LODs of "<base>" (or "<base>_LOD0"); nodes with a mirroring transform use a winding-flipped copy of their mesh.
  * Missing normals are computed flat (the glTF rule), missing tangents from UVs. Images: PNG and JPEG (decoded to
- * RGBA8, mips generated with an sRGB-correct box filter for colour slots), KTX2 with RGBA8 or BCn data and no
+ * RGBA8, mips generated with an sRGB-correct box filter for colour slots), KTX2 with RGBA8, BCn or ASTC data and no
  * supercompression. Status: SU_E_UNSUPPORTED_METHOD when built without the importer, SU_E_IO, SU_E_PARSE (with the
  * reason), SU_E_RESOURCE_LIMIT. */
 uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options, uint8_t **pak, size_t *pak_len,
                             SuAssetCookReport *report, char message[256]);
 /* Cooks one PNG or JPEG into a texture-only pack (free with free()). Supply a nonzero texture_id, for
  * example su_asset_id("textures/ground"), and SU_TEX_RGBA8_SRGB or SU_TEX_RGBA8_UNORM as the source format.
- * NO_MIPS keeps level 0 and BC selects BC1 for opaque pixels or BC3 for alpha, in the requested color space.
+ * NO_MIPS keeps level 0; BC selects BC1 for opaque pixels or BC3 for alpha, ASTC and ASTC_4X4 their formats, in the
+ * requested color space.
  * max_texture_size is a refusal threshold (default 4096, hard limit 16384 per axis); name and lod_screen
  * are unused. Encoded input is limited to 128 MiB and decoded RGBA8 to 64 MiB, checked before decoding.
  * Returns SU_E_IO for file errors, SU_E_PARSE for bad images, SU_E_RESOURCE_LIMIT for oversized input or

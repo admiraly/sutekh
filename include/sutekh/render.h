@@ -506,9 +506,14 @@ typedef struct SuRenderDeviceInfo {
     char why_not[160];             /* reason when meets_baseline is 0 */
     uint32_t bloom;                /* 1: the HDR format can be sampled with linear filtering, which bloom and auto
                                     * exposure need. 0: SuRenderPost requests are ignored (plain tonemap). */
-    uint32_t bc_textures;          /* 1: BC1..BC7 (BC6H included) textures are sampled natively; 0: decode on the CPU
-                                    * (su_bc6h_decode_block, su_dds_decode_rgba32f) and upload RGBA16F */
+    uint32_t bc_textures;          /* 1: BC1..BC7 (BC6H included) textures are sampled natively; 0: BC6H has to be decoded
+                                    * by the host (su_bc6h_decode_block, su_dds_decode_rgba32f) and uploaded as RGBA16F,
+                                    * the others see astc_textures */
     uint32_t gpu_particles;
+    uint32_t astc_textures;        /* API 19. 1: ASTC textures are sampled natively, as on nearly every phone. A device that
+                                    * cannot sample an 8-bit block format (ASTC, BC1..BC5, BC7) gets the texture as
+                                    * RGBA8, unpacked on the CPU at creation: it looks the same, and takes 4 to 9 times
+                                    * the memory, so cook packs for the devices they go to */
 } SuRenderDeviceInfo;
 
 /* Lists the Vulkan physical devices. *count receives the number found (all of them, even beyond cap).
@@ -676,7 +681,8 @@ typedef struct SuRenderSkinnedMeshDesc {
 
 typedef struct SuRenderTextureDesc {
     uint32_t width, height;
-    uint32_t format;                   /* SU_TEX_* (sutekh/asset.h); BCn needs device support */
+    uint32_t format;                   /* SU_TEX_* (sutekh/asset.h); BC6H needs device support, other block formats are
+                                        * unpacked for devices without it (SuRenderDeviceInfo.astc_textures) */
     uint32_t mip_count;
     const uint8_t *const *mip_data;    /* mip_data[mip * layers + layer]: su_asset_texture_level_size bytes each */
     uint32_t flags;                    /* SU_RENDER_UPLOAD_COPY */
@@ -830,7 +836,8 @@ SU_RENDER_API uint32_t su_render_env_create_ex(SuRenderer *r, uint32_t size, con
                                                SuRenderHandle *out);
 /* A texture straight from a parsed DDS (sutekh/dds.h): 2D, or a cube with a cube image view (6 layers). The format
  * (and so sRGB vs linear) comes from the SuDdsImage; choose it at su_dds_parse. BCn, BC6H included, is uploaded
- * natively when the device supports it; otherwise the handle is FAILED (see SuRenderDeviceInfo.bc_textures). The
+ * natively when the device supports it; otherwise a BC6H handle is FAILED and the others are unpacked to RGBA8 (see
+ * SuRenderDeviceInfo.bc_textures and astc_textures). The
  * image data must stay valid until READY unless SU_RENDER_UPLOAD_COPY. A cube can be drawn as the sky background
  * (SuRenderFrameDesc.sky_cube) without any prefiltering. */
 SU_RENDER_API uint32_t su_render_texture_create_dds(SuRenderer *r, const SuDdsImage *img, uint32_t flags, SuRenderHandle *out);

@@ -529,6 +529,7 @@ struct SuRenderer {
     VkPhysicalDeviceProperties props;
     int anisotropy;
     int bc;
+    int astc;
     char outdoor_missing[96];           /* why su_outdoor_create cannot work on this device; empty = it can */
     uint32_t family;
     VkDevice dev;
@@ -735,6 +736,10 @@ int su_rvk_flames_valid(const SuRenderFrameDesc *frame);
 void su_rvk_flames(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, const SuRenderFrameDesc *frame);
 uint32_t su_rvk_fail(SuRenderer *r, uint32_t code, const char *fmt, ...);
 int su_rvk_find_memory(SuRenderer *r, uint32_t bits, VkMemoryPropertyFlags want, uint32_t *type);
+/* Pack picture formats (SU_TEX_*): the Vulkan format, whether this device samples it, and the channels of its view. */
+VkFormat su_rvk_texture_format(uint32_t format);
+int su_rvk_can_sample(SuRenderer *r, uint32_t format);
+void su_rvk_view_swizzle(uint32_t format, VkComponentMapping *m);
 int su_rvk_make_buffer(SuRenderer *r, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, Buffer *b);
 void su_rvk_free_buffer(SuRenderer *r, Buffer *b);
 double su_rvk_now_ms(void);

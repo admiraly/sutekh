@@ -317,6 +317,13 @@ static uint8_t *halve(const uint8_t *src, uint32_t w, uint32_t h, int role, cons
     return dst;
 }
 
+#define COOK_ANY_ASTC (SU_ASSET_COOK_ASTC | SU_ASSET_COOK_ASTC_4X4)
+
+static int cook_flags_ok(uint32_t flags) { /* at most one kind of block compression */
+    const uint32_t blocks = flags & (SU_ASSET_COOK_BC | COOK_ANY_ASTC);
+    return (flags & ~(SU_ASSET_COOK_NO_MIPS | SU_ASSET_COOK_BC | COOK_ANY_ASTC)) == 0u && (blocks & (blocks - 1u)) == 0u;
+}
+
 /* Writes an RGBA8 texture with a generated mip chain; takes ownership of base. */
 static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint32_t h, int role,
                           int preserve_linear_alpha) {
@@ -364,14 +371,20 @@ static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint3
             lh = nh;
         }
     }
-    if (c->opt != NULL && (c->opt->flags & SU_ASSET_COOK_BC) != 0u) {
+    if (c->opt != NULL && (c->opt->flags & (SU_ASSET_COOK_BC | COOK_ANY_ASTC)) != 0u) {
         /* block-compress every level in place of the RGBA8 one */
+        const int astc = (c->opt->flags & COOK_ANY_ASTC) != 0u;
+        const int fine = (c->opt->flags & SU_ASSET_COOK_ASTC_4X4) != 0u;
         int alpha = 0;
         uint64_t k;
         for (k = 0; k < (uint64_t)w * h && (role == 0 || preserve_linear_alpha); k++) {
             alpha |= levels[0][k * 4u + 3u] != 255u;
         }
-        if (role == 2) {
+        if (astc) {
+            fmt = role == 2 ? SU_TEX_ASTC_4X4_NORMAL :
+                  role == 0 ? (fine ? SU_TEX_ASTC_4X4_SRGB : SU_TEX_ASTC_6X6_SRGB) :
+                              (fine ? SU_TEX_ASTC_4X4_UNORM : SU_TEX_ASTC_6X6_UNORM);
+        } else if (role == 2) {
             fmt = SU_TEX_BC5_UNORM;
         } else if (role == 1) {
             fmt = alpha ? SU_TEX_BC3_UNORM : SU_TEX_BC1_UNORM;
@@ -382,7 +395,11 @@ static uint32_t put_rgba8(Cook *c, uint64_t id, uint8_t *base, uint32_t w, uint3
             uint32_t lw = w >> i ? w >> i : 1u;
             uint32_t lh = h >> i ? h >> i : 1u;
             uint8_t *bc = malloc((size_t)su_asset_texture_level_size(fmt, lw, lh));
-            if (bc == NULL || su_asset_bc_encode(fmt, levels[i], lw, lh, bc) != SU_OK) {
+            for (k = 0; astc && !alpha && k < (uint64_t)lw * lh; k++) {
+                levels[i][k * 4u + 3u] = 255u; /* not used by the slot: no bits for it */
+            }
+            if (bc == NULL ||
+                (astc ? su_asset_astc_encode(fmt, levels[i], lw, lh, bc) : su_asset_bc_encode(fmt, levels[i], lw, lh, bc)) != SU_OK) {
                 uint32_t q;
                 free(bc);
                 for (q = 0; q < n; q++) {
@@ -425,11 +442,15 @@ static uint32_t ktx2_format(uint32_t vk) {
     case 141: return SU_TEX_BC5_UNORM;
     case 145: return SU_TEX_BC7_UNORM;
     case 146: return SU_TEX_BC7_SRGB;
+    case 157: return SU_TEX_ASTC_4X4_UNORM;
+    case 158: return SU_TEX_ASTC_4X4_SRGB;
+    case 165: return SU_TEX_ASTC_6X6_UNORM;
+    case 166: return SU_TEX_ASTC_6X6_SRGB;
     default: return 0;
     }
 }
 
-/* Reads a KTX2 file (2D, one layer, one face, no supercompression, RGBA8 or BCn). */
+/* Reads a KTX2 file (2D, one layer, one face, no supercompression, RGBA8, BCn or ASTC). */
 static uint32_t put_ktx2(Cook *c, uint64_t id, const uint8_t *b, size_t len, int role, const char *what) {
     uint32_t vk;
     uint32_t w;
@@ -452,13 +473,13 @@ static uint32_t put_ktx2(Cook *c, uint64_t id, const uint8_t *b, size_t len, int
     }
     if (rd32le(b + 44) != 0u) {
         msgf(c->msg, "%s: supercompressed KTX2 (scheme %u, e.g. Basis Universal or zstd) is not supported; use "
-                     "uncompressed RGBA8 or BCn",
+                     "RGBA8, BCn or ASTC data",
              what, (unsigned)rd32le(b + 44));
         return SU_E_PARSE;
     }
     fmt = ktx2_format(vk);
     if (fmt == 0u) {
-        msgf(c->msg, "%s: KTX2 vkFormat %u is not supported (RGBA8, BC1/3/4/5/7)", what, (unsigned)vk);
+        msgf(c->msg, "%s: KTX2 vkFormat %u is not supported (RGBA8, BC1/3/4/5/7, ASTC 4x4/6x6)", what, (unsigned)vk);
         return SU_E_PARSE;
     }
     if (levels == 0u) {
@@ -479,8 +500,7 @@ static uint32_t put_ktx2(Cook *c, uint64_t id, const uint8_t *b, size_t len, int
         }
         mips[i] = b + off;
     }
-    if ((role == 0) != (fmt == SU_TEX_RGBA8_SRGB || fmt == SU_TEX_BC1_SRGB || fmt == SU_TEX_BC3_SRGB ||
-                        fmt == SU_TEX_BC7_SRGB)) {
+    if ((role == 0) != su_asset_texture_is_srgb(fmt)) {
         warn(c, "%s: KTX2 colour space does not match its material slot; kept as stored", what);
     }
     if ((fmt == SU_TEX_RGBA8_UNORM || fmt == SU_TEX_RGBA8_SRGB) && levels == 1u) {
@@ -1657,7 +1677,7 @@ uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options,
         message[0] = '\0';
     }
     if (path == NULL || pak == NULL || pak_len == NULL ||
-        (options != NULL && options->struct_size != sizeof *options)) {
+        (options != NULL && (options->struct_size != sizeof *options || !cook_flags_ok(options->flags)))) {
         return SU_E_INVALID_ARGUMENT;
     }
     *pak = NULL;
@@ -1786,7 +1806,7 @@ uint32_t su_asset_cook_image(const char *path, uint64_t texture_id, uint32_t for
     if (path == NULL || texture_id == 0u || pak == NULL || pak_len == NULL ||
         (format != SU_TEX_RGBA8_SRGB && format != SU_TEX_RGBA8_UNORM) ||
         (options != NULL && (options->struct_size != sizeof *options ||
-                             (options->flags & ~(SU_ASSET_COOK_NO_MIPS | SU_ASSET_COOK_BC)) != 0u))) {
+                             !cook_flags_ok(options->flags)))) {
         return SU_E_INVALID_ARGUMENT;
     }
     c.rep = &report;

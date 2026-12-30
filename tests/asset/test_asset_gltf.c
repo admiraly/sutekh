@@ -684,6 +684,23 @@ static void test_scene_b(void) {
             su_asset_pak_close(bp);
         }
         free(b);
+        /* and for phones: the same sizes, x and y in luminance and alpha */
+        b = NULL;
+        bp = NULL;
+        o.flags = SU_ASSET_COOK_ASTC;
+        CHECK(su_asset_cook_gltf(path_of("scene_b.glb"), &o, &b, &bl, &rep, msg) == SU_OK);
+        CHECK(b != NULL && su_asset_pak_open(b, bl, 0, &bp, msg) == SU_OK);
+        if (bp != NULL) {
+            uint8_t flat[4] = {0};
+            CHECK(su_asset_pak_texture(bp, su_asset_id("b/tex/#0.normal"), &tv) == SU_OK);
+            CHECK(tv.header->format == SU_TEX_ASTC_4X4_NORMAL && tv.header->mip_count == 2u && rep.texture_bytes == 32u);
+            CHECK(su_asset_texture_decode(tv.header->format, tv.mip_data[1], 1, 1, flat) == SU_OK);
+            CHECK(flat[0] == 128u && flat[1] == 128u && flat[2] == 0u && flat[3] == 255u);
+            su_asset_pak_close(bp);
+        }
+        free(b);
+        o.flags = SU_ASSET_COOK_ASTC | SU_ASSET_COOK_ASTC_4X4;
+        CHECK(su_asset_cook_gltf(path_of("scene_b.glb"), &o, &b, &bl, &rep, msg) == SU_E_INVALID_ARGUMENT);
     }
     /* truncated GLB */
     write_file("scene_b_cut.glb", glb, glb_len - 40u);

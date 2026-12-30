@@ -1,7 +1,8 @@
 /* Offline cook step and pack inspector (sutekh/asset.h).
  *
- *   asset_cook cook IN.gltf|IN.glb OUT.supak [--name NAME] [--max-texture N] [--no-mips] [--bc]
- *       imports the glTF file, writes the pack, prints the report and the pack's content SHA-256 (its address)
+ *   asset_cook cook IN.gltf|IN.glb OUT.supak [--name NAME] [--max-texture N] [--no-mips] [--bc | --astc | --astc-4x4]
+ *       imports the glTF file, writes the pack, prints the report and the pack's content SHA-256 (its address);
+ *       --bc compresses textures for desktop GPUs, --astc for phones (--astc-4x4: finer and larger)
  *   asset_cook info PACK.supak
  *       validates a pack and lists its resources
  *
@@ -137,6 +138,10 @@ static int cook(int argc, char **argv) {
             o.flags |= SU_ASSET_COOK_NO_MIPS;
         } else if (strcmp(argv[i], "--bc") == 0) {
             o.flags |= SU_ASSET_COOK_BC;
+        } else if (strcmp(argv[i], "--astc") == 0) {
+            o.flags |= SU_ASSET_COOK_ASTC;
+        } else if (strcmp(argv[i], "--astc-4x4") == 0) {
+            o.flags |= SU_ASSET_COOK_ASTC_4X4;
         } else {
             fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
@@ -184,7 +189,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "info") == 0) {
         return info(argv[2]);
     }
-    fprintf(stderr, "usage: asset_cook cook IN.gltf|IN.glb OUT.supak [--name NAME] [--max-texture N] [--no-mips] [--bc]\n"
+    fprintf(stderr, "usage: asset_cook cook IN.gltf|IN.glb OUT.supak [--name NAME] [--max-texture N] [--no-mips]\n"
+                    "                       [--bc | --astc | --astc-4x4]\n"
                     "       asset_cook info PACK.supak\n");
     return 2;
 }

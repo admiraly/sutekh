@@ -104,7 +104,13 @@ uint64_t su_asset_texture_level_size(uint32_t format, uint32_t width, uint32_t h
     case SU_TEX_BC2_SRGB:
     case SU_TEX_BC6H_UF16:
     case SU_TEX_BC6H_SF16:
+    case SU_TEX_ASTC_4X4_UNORM:
+    case SU_TEX_ASTC_4X4_SRGB:
+    case SU_TEX_ASTC_4X4_NORMAL:
         return bw * bh * 16u;
+    case SU_TEX_ASTC_6X6_UNORM:
+    case SU_TEX_ASTC_6X6_SRGB:
+        return ((uint64_t)width + 5u) / 6u * (((uint64_t)height + 5u) / 6u) * 16u;
     case SU_TEX_RGBA16F:
         return (uint64_t)width * height * 8u;
     default:
@@ -112,10 +118,30 @@ uint64_t su_asset_texture_level_size(uint32_t format, uint32_t width, uint32_t h
     }
 }
 
+uint32_t su_asset_texture_block(uint32_t format) {
+    switch (format) {
+    case SU_TEX_RGBA8_UNORM:
+    case SU_TEX_RGBA8_SRGB:
+    case SU_TEX_RGBA16F:
+        return 1;
+    case SU_TEX_ASTC_6X6_UNORM:
+    case SU_TEX_ASTC_6X6_SRGB:
+        return 6;
+    default:
+        return su_asset_texture_level_size(format, 1, 1) != 0u ? 4u : 0u;
+    }
+}
+
+int su_asset_texture_is_srgb(uint32_t format) {
+    return format == SU_TEX_RGBA8_SRGB || format == SU_TEX_BC1_SRGB || format == SU_TEX_BC2_SRGB || format == SU_TEX_BC3_SRGB ||
+           format == SU_TEX_BC7_SRGB || format == SU_TEX_ASTC_4X4_SRGB || format == SU_TEX_ASTC_6X6_SRGB;
+}
+
 const char *su_asset_texture_format_name(uint32_t format) {
     static const char *names[SU_TEX_FORMAT_COUNT] = {"unknown", "rgba8", "rgba8_srgb", "bc1", "bc1_srgb", "bc3",
                                                      "bc3_srgb", "bc4", "bc5", "bc7", "bc7_srgb", "bc2", "bc2_srgb",
-                                                     "bc6h_uf16", "bc6h_sf16", "rgba16f"};
+                                                     "bc6h_uf16", "bc6h_sf16", "rgba16f", "astc4x4", "astc4x4_srgb",
+                                                     "astc6x6", "astc6x6_srgb", "astc4x4_normal"};
     return format < SU_TEX_FORMAT_COUNT ? names[format] : "unknown";
 }
 
@@ -864,11 +890,6 @@ static uint32_t check_texture(const SuAssetPak *p, uint32_t ei, char *msg) {
     return SU_OK;
 }
 
-static int tex_is_srgb(uint32_t f) {
-    return f == SU_TEX_RGBA8_SRGB || f == SU_TEX_BC1_SRGB || f == SU_TEX_BC3_SRGB || f == SU_TEX_BC7_SRGB ||
-           f == SU_TEX_BC2_SRGB;
-}
-
 static uint32_t check_paint(const SuAssetPak *p, uint32_t ei, char *msg) {
     SuAssetPaint a;
     uint32_t i;
@@ -886,7 +907,7 @@ static uint32_t check_paint(const SuAssetPak *p, uint32_t ei, char *msg) {
         if (a.texture[i] != 0u) {
             uint32_t fmt;
             memcpy(&fmt, payload(p, (uint32_t)find_index(p, a.texture[i])) + 8, sizeof fmt);
-            if (i != SU_PAINT_SLOT_GLOW && tex_is_srgb(fmt) != need_srgb) {
+            if (i != SU_PAINT_SLOT_GLOW && su_asset_texture_is_srgb(fmt) != need_srgb) {
                 msgf(msg, "material %016llx: paint slot %u needs a %s texture", id, (unsigned)i,
                      need_srgb ? "sRGB" : "linear");
                 return SU_E_PARSE;

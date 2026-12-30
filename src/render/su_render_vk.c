@@ -412,6 +412,7 @@ static int describe(VkFns *f, VkPhysicalDevice pd, VkSurfaceKHR surface, SuRende
         memset(&ft, 0, sizeof ft);
         f->vkGetPhysicalDeviceFeatures(pd, &ft);
         info->bc_textures = ft.textureCompressionBC == VK_TRUE;
+        info->astc_textures = ft.textureCompressionASTC_LDR == VK_TRUE;
     }
     if (p.apiVersion < VK_API_VERSION_1_1) {
         snprintf(info->why_not, sizeof info->why_not, "device supports Vulkan %u.%u; 1.1 is required",
@@ -3647,8 +3648,10 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     memset(&want, 0, sizeof want);
     r->anisotropy = have.samplerAnisotropy == VK_TRUE;
     r->bc = have.textureCompressionBC == VK_TRUE;
+    r->astc = have.textureCompressionASTC_LDR == VK_TRUE;
     want.samplerAnisotropy = have.samplerAnisotropy;
     want.textureCompressionBC = have.textureCompressionBC;
+    want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
     outdoor_features(r, &have, &want, &want12);
     memset(&qi, 0, sizeof qi);
     qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;

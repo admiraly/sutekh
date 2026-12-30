@@ -184,7 +184,7 @@ static void draw(SuRenderer *renderer, const SuAssetPak *pack, int red, int gree
     su_render_pak_release(renderer, &uploaded);
 }
 
-static int offscreen(const SuAssetPak *png_pack, const SuAssetPak *jpeg_pack) {
+static int offscreen(const SuAssetPak *png_pack, const SuAssetPak *jpeg_pack, const SuAssetPak *astc_pack) {
     SuRenderDeviceInfo devices[8];
     SuRenderDesc desc = {0};
     SuRenderer *renderer = NULL;
@@ -211,13 +211,16 @@ static int offscreen(const SuAssetPak *png_pack, const SuAssetPak *jpeg_pack) {
     }
     draw(renderer, png_pack, 128, 64, 32);
     draw(renderer, jpeg_pack, 137, 137, 137); /* linear 64/255 encoded to sRGB by the output */
+    CHECK(su_render_device(renderer, &devices[0]) == SU_OK);
+    printf("ASTC: %s\n", devices[0].astc_textures ? "sampled by the device" : "unpacked on the CPU for this device");
+    draw(renderer, astc_pack, 128, 64, 32); /* the same picture either way */
     su_render_destroy(renderer);
     return 0;
 }
 #endif
 
 int main(int argc, char **argv) {
-    SuAssetPak *png_pack, *jpeg_pack, *bc_pack;
+    SuAssetPak *png_pack, *jpeg_pack, *bc_pack, *astc_pack;
     int code = 0;
     (void)argv;
     CHECK(write_file("solid.png", png, sizeof png));
@@ -235,19 +238,34 @@ int main(int argc, char **argv) {
     bc_pack = cook("alpha.png", "bc.supak", SU_TEX_RGBA8_SRGB,
                    SU_ASSET_COOK_BC | SU_ASSET_COOK_NO_MIPS, SU_TEX_BC3_SRGB, 1u);
     su_asset_pak_close(bc_pack);
+    astc_pack = cook("alpha.png", "astc.supak", SU_TEX_RGBA8_UNORM, SU_ASSET_COOK_ASTC, SU_TEX_ASTC_6X6_UNORM, 3u);
+    su_asset_pak_close(astc_pack);
+    astc_pack = cook("solid.jpg", "astc.supak", SU_TEX_RGBA8_SRGB, SU_ASSET_COOK_ASTC_4X4, SU_TEX_ASTC_4X4_SRGB, 3u);
+    su_asset_pak_close(astc_pack);
+    astc_pack = cook("solid.png", "astc.supak", SU_TEX_RGBA8_SRGB, SU_ASSET_COOK_ASTC, SU_TEX_ASTC_6X6_SRGB, 3u);
+    {
+        SuAssetCookOptions both = {0};
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        char message[256];
+        both.struct_size = sizeof both;
+        both.flags = SU_ASSET_COOK_BC | SU_ASSET_COOK_ASTC; /* one kind of blocks at a time */
+        CHECK(su_asset_cook_image("solid.png", 1u, SU_TEX_RGBA8_SRGB, &both, &bytes, &len, message) == SU_E_INVALID_ARGUMENT);
+    }
     refusal("corrupt.png", 0u, SU_E_PARSE);
     refusal("large.png", 20000u, SU_E_RESOURCE_LIMIT);
     refusal("solid.png", 3u, SU_E_RESOURCE_LIMIT);
     refusal("missing.png", 0u, SU_E_IO);
 #ifdef SU_TEST_IMAGE_RENDER
     if (argc > 1 && failures == 0u) {
-        code = offscreen(png_pack, jpeg_pack);
+        code = offscreen(png_pack, jpeg_pack, astc_pack);
     }
 #else
     (void)argc;
 #endif
     su_asset_pak_close(png_pack);
     su_asset_pak_close(jpeg_pack);
+    su_asset_pak_close(astc_pack);
     printf("test_asset_image: %u checks, %u failures\n", checks, failures);
     return failures == 0u ? code : 1;
 }
