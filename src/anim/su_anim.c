@@ -403,7 +403,7 @@ uint32_t su_anim_play(SuAnimPlayer *p, uint32_t layer, const SuAssetClipView *cl
     }
     l = &p->layer[layer];
     a = l->count > 0u ? &l->play[l->count - 1u] : NULL;
-    if (a != NULL && a->clip.header == clip->header && (flags & SU_ANIM_RESTART) == 0u && !ended(a)) {
+    if (a != NULL && a->clip.header == clip->header && (flags & SU_ANIM_RESTART) == 0u) {
         a->flags = flags;
         a->speed = speed;
         l->leaving = 0;

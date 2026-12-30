@@ -484,7 +484,9 @@ static void test_player(const Fixture *x) {
     CHECK(su_anim_done(&p, 0) && p.layer[0].count == 1u);
     su_anim_player_pose(&p, pose);
     NEAR(pose[LEG].scale[0], 2.0, 1e-3); /* stays at the end */
-    CHECK(su_anim_play(&p, 0, &x->raise, 0.0f, 1.0f, 0) == SU_OK); /* over: begins again */
+    CHECK(su_anim_play(&p, 0, &x->raise, 0.0f, 1.0f, 0) == SU_OK); /* asked for again: still over */
+    CHECK(su_anim_done(&p, 0));
+    CHECK(su_anim_play(&p, 0, &x->raise, 0.0f, 1.0f, SU_ANIM_RESTART) == SU_OK);
     su_anim_update(&p, 0.25f);
     su_anim_player_pose(&p, pose);
     NEAR(pose[LEG].scale[0], 1.5, 1e-3);

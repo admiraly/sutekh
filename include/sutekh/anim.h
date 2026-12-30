@@ -91,7 +91,7 @@ void su_anim_place(const SuMat4f *joint, SuVec3f *pos, SuQuatf *rot, float *scal
 #define SU_ANIM_FADES 4u       /* clips fading into each other on one layer */
 #define SU_ANIM_EVENTS 16u     /* per update */
 
-#define SU_ANIM_RESTART 0x4u   /* begin again even if this clip is already playing */
+#define SU_ANIM_RESTART 0x4u   /* begin again even if this clip is the newest already */
 #define SU_ANIM_HOLD 0x8u      /* layers 1..: keep the last pose of a clip that does not loop, instead of fading out */
 
 typedef struct SuAnimPlay {
@@ -131,9 +131,9 @@ typedef struct SuAnimPlayer {
 void su_anim_player_init(SuAnimPlayer *p, const SuAnimRig *rig);
 /* How a layer goes over those below it. mask must stay valid. After su_anim_player_init: weight 1, no mask, not additive. */
 uint32_t su_anim_layer(SuAnimPlayer *p, uint32_t layer, float weight, const float *mask, int additive);
-/* Fades the clip in over fade_s seconds. When it is already the newest on its layer and has not ended, it goes on, with
- * the new speed and flags (so this may be called every frame), unless SU_ANIM_RESTART is given. A clip that does not loop
- * stays at its end on layer 0; on higher layers the layer fades out over the last fade_s seconds. */
+/* Fades the clip in over fade_s seconds. When it is already the newest on its layer, it goes on (or stays at its end), with
+ * the new speed and flags, so this may be called every frame; SU_ANIM_RESTART makes it begin again. A clip that does not
+ * loop stays at its end on layer 0; on higher layers the layer fades out over the last fade_s seconds. */
 uint32_t su_anim_play(SuAnimPlayer *p, uint32_t layer, const SuAssetClipView *clip, float fade_s, float speed, uint32_t flags);
 /* Fades a layer out. Layer 0 fades to the skeleton's rest pose. */
 void su_anim_stop(SuAnimPlayer *p, uint32_t layer, float fade_s);

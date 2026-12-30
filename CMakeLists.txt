@@ -901,14 +901,33 @@ sutekh_apply_warnings(su_app)
 include(cmake/SutekhApp.cmake)
 if(TARGET su_window AND TARGET su_render AND (SUTEKH_BUILD_EXAMPLES OR SUTEKH_BUILD_TESTS))
     sutekh_add_app(mobile_demo examples/mobile/mobile_demo.c)
-    target_link_libraries(mobile_demo PRIVATE su_window su_render su_input su_audio su_host)
+    target_link_libraries(mobile_demo PRIVATE su_window su_render su_input su_audio su_host su_anim)
     if(NOT WIN32)
         target_link_libraries(mobile_demo PRIVATE m)
     endif()
     sutekh_apply_warnings(mobile_demo)
+    set(sutekh_demo_args "")
+    if(SUTEKH_HAVE_ASSET_IMPORT AND NOT CMAKE_CROSSCOMPILING)
+        # its models, made and cooked here; the Android package takes the same files (--assets)
+        set(sutekh_demo_assets "${CMAKE_CURRENT_BINARY_DIR}/mobile_demo_assets")
+        set(sutekh_demo_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/mobile/make_models.py")
+        file(MAKE_DIRECTORY "${sutekh_demo_assets}")
+        add_custom_command(OUTPUT "${sutekh_demo_assets}/hero.supak" "${sutekh_demo_assets}/imp.supak" "${sutekh_demo_assets}/arena.supak"
+            COMMAND ${SUTEKH_PYTHON} -I "${sutekh_demo_source}" "${CMAKE_CURRENT_BINARY_DIR}/mobile_demo_models"
+            COMMAND asset_cook cook mobile_demo_models/hero.glb "${sutekh_demo_assets}/hero.supak" --name hero --astc
+            COMMAND asset_cook cook mobile_demo_models/imp.glb "${sutekh_demo_assets}/imp.supak" --name imp --astc
+            COMMAND asset_cook cook mobile_demo_models/arena.glb "${sutekh_demo_assets}/arena.supak" --name arena --astc
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+            DEPENDS "${sutekh_demo_source}" asset_cook VERBATIM)
+        add_custom_target(mobile_demo_assets DEPENDS "${sutekh_demo_assets}/hero.supak")
+        add_dependencies(mobile_demo mobile_demo_assets)
+        target_compile_definitions(mobile_demo PRIVATE SU_DEMO_ASSETS="${sutekh_demo_assets}")
+        set(sutekh_demo_args --models)
+    endif()
     if(SUTEKH_BUILD_TESTS AND NOT ANDROID)
         # plays itself with scripted fingers; 77: no Vulkan device
-        add_test(NAME demo_mobile COMMAND mobile_demo --offscreen "${CMAKE_CURRENT_BINARY_DIR}/mobile_demo.ppm" --frames 900)
+        add_test(NAME demo_mobile COMMAND mobile_demo --offscreen "${CMAKE_CURRENT_BINARY_DIR}/mobile_demo.ppm" --frames 900
+                 ${sutekh_demo_args})
         set_tests_properties(demo_mobile PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

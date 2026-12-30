@@ -18,7 +18,7 @@ sutekh_add_app builds. Only the Android command line tools, a JDK and Python's s
     permissions        list, for example ["INTERNET", "ACCESS_NETWORK_STATE", "VIBRATE"] (default: none)
     icon               PNG, at least 192 x 192, drawn by old launchers and, in the middle two thirds, by new ones
     icon_background    "#RRGGBB" behind a transparent icon (default "#000000")
-    assets             directory; everything in it is packaged and opened with su_app_asset_open
+    assets             directory; everything in it is packaged and opened with su_app_asset_open (--assets DIR overrides it)
     uncompressed       file name endings stored as they are, so that they are used in place (default [".supak"])
     backup             false: progress is not part of the device's backup (default true)
     min_sdk            default 29, the least Sutekh supports
@@ -387,6 +387,10 @@ def package(args):
     with open(args.config, encoding="utf-8") as f:
         c = check_config(json.load(f), os.path.dirname(os.path.abspath(args.config)))
     c["debuggable"] = args.debuggable
+    if args.assets:
+        if not os.path.isdir(args.assets):
+            raise PackageError("--assets must name a directory: %s" % args.assets)
+        c["assets"] = args.assets
     libs = []
     for item in args.lib:
         abi, _, path = item.partition("=")
@@ -417,6 +421,7 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--tools")
     p.add_argument("--lib", action="append", required=True, metavar="ABI=FILE", help="libmain.so for arm64-v8a or x86_64")
+    p.add_argument("--assets", metavar="DIR", help="directory to package, instead of the config's")
     p.add_argument("--apk")
     p.add_argument("--aab")
     p.add_argument("--keystore")

@@ -1,15 +1,19 @@
 /* A small action game for phones, and the example of everything an app needs around the simulation: window and life cycle
  * (sutekh/window.h), on-screen controls (sutekh/touch.h), the renderer's tile pass and render scale (sutekh/render.h),
- * sound, saved progress, device state and frame pacing (sutekh/app.h). The same source runs on a desktop, with the mouse
- * as a finger, WASD and a controller.
+ * animated characters from packaged files (sutekh/anim.h), sound, saved progress, device state and frame pacing
+ * (sutekh/app.h). The same source runs on a desktop, with the mouse as a finger, WASD and a controller.
  *
  * Left thumb: a stick that appears under it. Right side: attack, dash, a thrown blast that is aimed by dragging; dragging
  * elsewhere turns the camera. Back pauses, Back again leaves.
  *
  *   mobile_demo                               play
- *   mobile_demo --offscreen FILE.ppm [--frames N] [--size WxH]
+ *   mobile_demo --offscreen FILE.ppm [--frames N] [--size WxH] [--models]
  *                                             plays itself with scripted fingers, checks what must have happened, and
- *                                             writes the last frame; exit 77 without a Vulkan device
+ *                                             writes the last frame; exit 77 without a Vulkan device. --models: fails
+ *                                             when the packaged models are missing
+ *
+ * The models come from make_models.py and asset_cook. Without them (a build without the glTF importer) the figures are
+ * simple shapes.
  *
  * Android: tools/android_package.py makes the installable package (docs/MOBILE.md). */
 /* SPDX-FileCopyrightText: 2026 admiraly */
@@ -19,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sutekh/anim.h"
 #include "sutekh/app.h"
 #include "sutekh/audio.h"
 #include "sutekh/clock.h"
@@ -36,6 +41,9 @@
 #define PI 3.14159265f
 
 enum { STICK = 1, ATTACK, DASH, BLAST, LOOK };
+enum { HERO, IMP, ARENA_MODEL, MODELS };
+enum { IDLE, RUN, SLASH_A, SLASH_B, THROW, SPRINT, HURT, FALL, HERO_CLIPS };
+enum { IMP_RUN, IMP_WAIT, IMP_HURT, IMP_CLIPS };
 
 static const SuTouchControl CONTROLS[] = {
     {STICK, SU_TOUCH_STICK, SU_TOUCH_FLOATING | SU_TOUCH_FOLLOW, SU_TOUCH_LEFT_BOTTOM, 96, 96, 56, {0, 0.25f, 0.45f, 0.75f}, 0,
@@ -84,13 +92,20 @@ typedef struct Commands {
     int attack, dash, blast;
 } Commands;
 
+typedef struct Model {
+    SuAppAsset file;
+    SuAssetPak *pak;
+    SuRenderPak gpu;
+    SuAnimRig rig;         /* figures only */
+} Model;
+
 static struct {
     SuApp *app;
     SuWindow *window;
     SuRenderer *renderer;
     SuAudioMixer *mixer;
     SuAudioDevice *audio;
-    SuAudioClip *hit, *blast, *hurt;
+    SuAudioClip *hit, *blast, *hurt, *step;
     SuTouch touch;
     SuInputState input;
     Game game;
@@ -98,6 +113,16 @@ static struct {
     SuAppDevice device;
     SuRenderInstance shapes[FOES * 3u + SPARKS + 64u];
     uint32_t shape_count;
+    Model model[MODELS];
+    int models;                /* all of them are there */
+    SuAssetClipView hero_clip[HERO_CLIPS], imp_clip[IMP_CLIPS];
+    SuAnimPlayer hero, imp[FOES];
+    float imp_hurt[FOES], hero_hurt; /* as of the last frame, to see new hits */
+    float imp_yaw[FOES], hero_yaw;
+    float body[SU_ASSET_MAX_JOINTS], stride; /* what a blow takes from the run: all of it above the hips */
+    uint32_t swings, blasts, steps;
+    SuRenderObject objects[FOES + 2u];
+    SuMat4f palette[1024];
     SuHudVertex hud_vertices[HUD_VERTICES];
     uint32_t paused, buzz;
     float render_scale, frame_ms;
@@ -329,7 +354,171 @@ static void tick(Game *s, const Commands *c) {
     }
 }
 
+/* ---------- the figures ---------- */
+
+static int open_model(Model *m, const char *name) {
+    char path[64], message[256] = "";
+    SuAssetSkeletonView skeleton;
+    uint32_t st;
+    snprintf(path, sizeof path, "%s.supak", name);
+    st = su_app_asset_open(g.app, path, &m->file);
+    if (st == SU_OK) { /* used in place when the package keeps it aligned, as android_package.py does */
+        st = su_asset_pak_open(m->file.bytes, m->file.len, ((uintptr_t)m->file.bytes & 15u) == 0u ? SU_ASSET_PAK_BORROW : 0u, &m->pak, message);
+    }
+    if (st == SU_OK) {
+        st = su_render_upload_pak(g.renderer, m->pak, 0, &m->gpu);
+    }
+    if (st != SU_OK) {
+        su_app_log(g.app, SU_APP_LOG_WARN, "%s: %s %s", path, su_status_name(st), message);
+        return 0;
+    }
+    snprintf(path, sizeof path, "%s/skeleton", name);
+    return su_asset_pak_skeleton(m->pak, su_asset_id(path), &skeleton) != SU_OK || su_anim_rig_init(&m->rig, &skeleton) == SU_OK;
+}
+
+static int open_clips(const Model *m, const char *name, const char *const *clips, uint32_t count, SuAssetClipView *out) {
+    char id[64];
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        snprintf(id, sizeof id, "%s/anim/%s", name, clips[i]);
+        if (su_asset_pak_clip(m->pak, su_asset_id(id), &out[i]) != SU_OK) {
+            su_app_log(g.app, SU_APP_LOG_WARN, "there is no clip %s", id);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void load_models(void) {
+    static const char *const hero[HERO_CLIPS] = {"idle", "run", "slash_a", "slash_b", "throw", "dash", "hurt", "fall"};
+    static const char *const imp[IMP_CLIPS] = {"run", "wait", "hurt"};
+    uint32_t i;
+    g.models = open_model(&g.model[HERO], "hero") && open_model(&g.model[IMP], "imp") && open_model(&g.model[ARENA_MODEL], "arena") &&
+               open_clips(&g.model[HERO], "hero", hero, HERO_CLIPS, g.hero_clip) &&
+               open_clips(&g.model[IMP], "imp", imp, IMP_CLIPS, g.imp_clip);
+    if (!g.models) {
+        su_app_log(g.app, SU_APP_LOG_WARN, "no models: simple shapes instead");
+        return;
+    }
+    su_anim_player_init(&g.hero, &g.model[HERO].rig);
+    (void)su_anim_layer(&g.hero, 1, 1.0f, g.body, 0);
+    (void)su_anim_layer(&g.hero, 2, 1.0f, NULL, 1);
+    for (i = 0; i < FOES; i++) {
+        su_anim_player_init(&g.imp[i], &g.model[IMP].rig);
+        (void)su_anim_layer(&g.imp[i], 1, 1.0f, NULL, 1);
+    }
+}
+
+static void close_models(void) {
+    uint32_t i;
+    for (i = 0; i < MODELS; i++) {
+        if (g.renderer != NULL) {
+            su_render_pak_release(g.renderer, &g.model[i].gpu);
+        }
+    }
+    su_render_destroy(g.renderer); /* it may still read from the packs */
+    g.renderer = NULL;
+    for (i = 0; i < MODELS; i++) {
+        su_asset_pak_close(g.model[i].pak);
+        su_app_asset_close(&g.model[i].file);
+    }
+}
+
+/* Turns smoothly towards an angle, the shorter way. */
+static float turn_to(float yaw, float target, float dt) {
+    const float way = remainderf(target - yaw, 2.0f * PI);
+    return yaw + way * (1.0f - expf(-18.0f * dt));
+}
+
+/* Chooses clips from what the game does, and moves them on. The game never asks the figures anything. */
+static void animate(float dt) {
+    const Game *s = &g.game;
+    const float speed = sqrtf(s->vx * s->vx + s->vz * s->vz);
+    const uint32_t step = (uint32_t)su_asset_id("step");
+    uint32_t i;
+    g.hero_yaw = turn_to(g.hero_yaw, s->facing, dt);
+    if (s->health <= 0.0f) {
+        (void)su_anim_play(&g.hero, 0, &g.hero_clip[FALL], 0.1f, 1.0f, 0);
+        su_anim_stop(&g.hero, 1, 0.1f);
+    } else if (s->dash > 0.0f) {
+        (void)su_anim_play(&g.hero, 0, &g.hero_clip[SPRINT], 0.05f, 1.0f, 0);
+    } else if (speed > 0.6f) {
+        (void)su_anim_play(&g.hero, 0, &g.hero_clip[RUN], 0.15f, 0.25f + speed / 7.0f, SU_ANIM_LOOP);
+    } else {
+        (void)su_anim_play(&g.hero, 0, &g.hero_clip[IDLE], 0.2f, 1.0f, SU_ANIM_LOOP);
+    }
+    if (s->swings != g.swings) {
+        (void)su_anim_play(&g.hero, 1, &g.hero_clip[s->swings % 2u == 0u ? SLASH_A : SLASH_B], 0.07f, 1.5f, SU_ANIM_RESTART);
+    } else if (s->blasts != g.blasts) {
+        (void)su_anim_play(&g.hero, 1, &g.hero_clip[THROW], 0.07f, 1.2f, SU_ANIM_RESTART);
+    }
+    if (s->hurt > g.hero_hurt) {
+        (void)su_anim_play(&g.hero, 2, &g.hero_clip[HURT], 0.02f, 1.0f, SU_ANIM_RESTART);
+    }
+    g.swings = s->swings;
+    g.blasts = s->blasts;
+    g.hero_hurt = s->hurt;
+    /* running legs keep running under a blow; standing ones step into it */
+    g.stride += ((speed > 2.0f ? 0.0f : 1.0f) - g.stride) * (1.0f - expf(-12.0f * dt));
+    su_anim_mask(&g.model[HERO].rig, su_anim_joint(&g.model[HERO].rig, "spine"), g.body);
+    for (i = 0; i < g.model[HERO].rig.skeleton.header->joint_count; i++) {
+        g.body[i] = fmaxf(g.body[i], g.stride);
+    }
+    su_anim_update(&g.hero, dt);
+    for (i = 0; i < g.hero.event_count; i++) {
+        if (g.hero.event[i].name_hash == step && g.hero.event[i].layer == 0u) {
+            g.steps++;
+            sound(g.step, 0.10f, 0.9f + 0.2f * (float)(g.steps % 2u));
+        }
+    }
+    for (i = 0; i < FOES; i++) {
+        const Foe *e = &s->foe[i];
+        const int still = e->wait > 0.0f;
+        const float pace = sqrtf(e->vx * e->vx + e->vz * e->vz);
+        if (e->health <= 0.0f) {
+            su_anim_stop(&g.imp[i], 0, 0.0f);
+            su_anim_stop(&g.imp[i], 1, 0.0f);
+            g.imp_yaw[i] = atan2f(s->x - e->x, s->z - e->z);
+        } else {
+            (void)su_anim_play(&g.imp[i], 0, &g.imp_clip[still ? IMP_WAIT : IMP_RUN], 0.15f, still ? 0.8f + 0.03f * (float)i : 0.5f + pace * 0.25f, SU_ANIM_LOOP);
+            if (e->hurt > g.imp_hurt[i]) {
+                (void)su_anim_play(&g.imp[i], 1, &g.imp_clip[IMP_HURT], 0.02f, 1.0f, SU_ANIM_RESTART);
+            }
+            g.imp_yaw[i] = turn_to(g.imp_yaw[i], atan2f(s->x - e->x, s->z - e->z), dt);
+        }
+        g.imp_hurt[i] = e->hurt;
+        su_anim_update(&g.imp[i], dt);
+    }
+}
+
 /* ---------- drawing ---------- */
+
+/* Adds a model to the frame, posed by its player. */
+static void put(SuRenderFrameDesc *f, const Model *m, const SuAnimPlayer *player, float x, float z, float yaw, float scale, float flash) {
+    SuRenderObject *o = &g.objects[f->object_count];
+    const SuVec3f up = {0, 1, 0};
+    if (f->object_count == sizeof g.objects / sizeof g.objects[0]) {
+        return;
+    }
+    memset(o, 0, sizeof *o);
+    if (player != NULL) {
+        if (f->skin_matrix_count + m->rig.skeleton.header->bind_count > sizeof g.palette / sizeof g.palette[0]) {
+            return;
+        }
+        o->skin_offset = f->skin_matrix_count;
+        o->skin_count = su_anim_player_palette(player, NULL, g.palette + f->skin_matrix_count);
+        f->skin_matrix_count += o->skin_count;
+    }
+    o->pos = su_wpos((double)x, 0.0, (double)z);
+    o->rot = su_quatf_axis_angle(up, yaw);
+    o->scale = scale;
+    o->tint[0] = 1.0f + 3.0f * flash;
+    o->tint[1] = o->tint[2] = 1.0f + flash;
+    o->tint[3] = 1.0f;
+    o->emissive = 1.0f;
+    o->model = m->gpu.model;
+    f->object_count++;
+}
 
 static void shape(uint32_t mesh, float x, float y, float z, float scale, SuQuatf rot, float r, float gr, float b) {
     SuRenderInstance *p;
@@ -382,6 +571,12 @@ static void centered(SuHud *h, float x, float y, float scale, uint32_t color, co
     (void)su_hud_text(h, x - w * 0.5f, y - t * 0.5f, scale, color, text);
 }
 
+static void to_the_left(SuHud *h, float x, float y, float scale, uint32_t color, const char *text) {
+    float w, t;
+    su_hud_measure(text, scale, &w, &t);
+    (void)su_hud_text(h, x - w, y, scale, color, text);
+}
+
 static void button(SuHud *h, uint32_t id, const char *label, float ready, float px) {
     const SuTouchControlState *c = su_touch_state(&g.touch, id);
     const float x = c->center_x * px, y = c->center_y * px, r = c->radius * px;
@@ -400,6 +595,7 @@ static void draw_hud(SuHud *h, const SuTouchScreen *screen, float px, float unit
     const float left = (float)screen->safe_x * px, top = (float)screen->safe_y * px;
     const float right = left + (float)screen->safe_width * px, middle = h->width * 0.5f;
     const float text = unit * 1.6f;
+    char line[96];
     if (stick->down) {
         disc(h, stick->center_x * px, stick->center_y * px, stick->radius * px, 0x30FFFFFFu);
         ring(h, stick->center_x * px, stick->center_y * px, stick->radius * px, 2.0f * unit, 0xA0FFFFFFu, 1.0f);
@@ -414,9 +610,11 @@ static void draw_hud(SuHud *h, const SuTouchScreen *screen, float px, float unit
     su_hud_rect(h, left + 12 * unit, top + 12 * unit, 204 * unit, 16 * unit, 0xA0101010u);
     su_hud_rect(h, left + 14 * unit, top + 14 * unit, 200 * unit * s->health, 12 * unit, s->hurt > 0.0f ? 0xFF6060FFu : 0xFF50C850u);
     (void)su_hud_textf(h, left + 14 * unit, top + 34 * unit, text, 0xFFFFFFFFu, "Score %u   Best %u", s->score, g.save.best);
-    (void)su_hud_textf(h, right - 190 * unit, top + 12 * unit, text, 0xFFFFFFFFu, "Wave %u", s->wave);
-    (void)su_hud_textf(h, right - 190 * unit, top + 30 * unit, unit, 0xC0FFFFFFu, "%.1f ms  scale %.2f  heat %u  battery %d%%",
-                       (double)g.frame_ms, (double)g.render_scale, g.device.thermal, g.device.battery_percent);
+    snprintf(line, sizeof line, "Wave %u", s->wave);
+    to_the_left(h, right - 12 * unit, top + 12 * unit, text, 0xFFFFFFFFu, line);
+    snprintf(line, sizeof line, "%.1f ms  scale %.2f  heat %u  battery %d%%", (double)g.frame_ms, (double)g.render_scale,
+             g.device.thermal, g.device.battery_percent);
+    to_the_left(h, right - 12 * unit, top + 30 * unit, unit, 0xC0FFFFFFu, line);
     if (g.paused || s->health <= 0.0f) {
         su_hud_rect(h, 0, 0, h->width, h->height, 0x90000000u);
         centered(h, middle, h->height * 0.38f, unit * 5.0f, 0xFFFFFFFFu, g.paused ? "PAUSED" : "DEFEATED");
@@ -425,18 +623,10 @@ static void draw_hud(SuHud *h, const SuTouchScreen *screen, float px, float unit
     }
 }
 
-static uint32_t draw(uint32_t width, uint32_t height, const SuTouchScreen *screen, float px) {
-    static SuRenderFrameDesc f; /* large */
-    static SuFxVertex glow[2048];
-    const Game *s = &g.game;
+/* The game without models. */
+static void simple_figures(const Game *s) {
     const float fast = s->swing > 0.0f ? s->swing / 0.28f : 0.0f, stride = sinf((float)s->walked * 4.0f) * 0.12f;
-    const SuVec3f right = {1, 0, 0}, up = {0, 1, 0};
-    SuQuatf look;
-    SuFxBuffer fx;
-    SuHud hud;
     uint32_t i;
-    float bump = s->shake * sinf((float)s->next_spark * 1.7f + s->shake * 60.0f);
-    g.shape_count = 0;
     shape(SU_MESH_BOX, 0, -30.0f, 0, 60.0f, turned(0), 0.09f, 0.10f, 0.13f);
     for (i = 0; i < 24u; i++) {
         const float a = 2.0f * PI * (float)i / 24.0f;
@@ -466,18 +656,51 @@ static uint32_t draw(uint32_t width, uint32_t height, const SuTouchScreen *scree
             shape(SU_MESH_SPHERE, e->x + sinf(yaw - 0.35f) * 0.42f, 0.65f + hop, e->z + cosf(yaw - 0.35f) * 0.42f, 0.2f, turned(yaw), 1, 0.9f, 0.4f);
         }
     }
+}
+
+static uint32_t draw(uint32_t width, uint32_t height, const SuTouchScreen *screen, float px, float dt) {
+    static SuRenderFrameDesc f; /* large */
+    static SuFxVertex glow[2048];
+    const Game *s = &g.game;
+    const SuVec3f right = {1, 0, 0}, up = {0, 1, 0};
+    SuQuatf look;
+    SuFxBuffer fx;
+    SuHud hud;
+    uint32_t i;
+    float bump = s->shake * sinf((float)s->next_spark * 1.7f + s->shake * 60.0f);
+    g.shape_count = 0;
+    if (g.models) {
+        animate(dt);
+    } else {
+        simple_figures(s);
+    }
     memset(&f, 0, sizeof f);
     f.struct_size = sizeof f;
+    if (g.models) {
+        put(&f, &g.model[ARENA_MODEL], NULL, 0, 0, 0, 1.0f, 0.0f);
+        put(&f, &g.model[HERO], &g.hero, s->x, s->z, g.hero_yaw, 1.0f, s->hurt > 0.5f ? 1.0f : 0.0f);
+        for (i = 0; i < FOES; i++) {
+            if (s->foe[i].health > 0.0f) {
+                put(&f, &g.model[IMP], &g.imp[i], s->foe[i].x, s->foe[i].z, g.imp_yaw[i], 1.0f, s->foe[i].hurt > 0.08f ? 1.0f : 0.0f);
+            }
+        }
+        f.objects = g.objects;
+        f.skin_matrices = f.skin_matrix_count > 0u ? g.palette : NULL;
+        f.shadow.flags = SU_SHADOW_ON;
+        f.shadow.size = 1024;
+        f.shadow.distance = 24.0f;
+        f.shadow.strength = 0.8f;
+    }
     look = su_quatf_mul(su_quatf_axis_angle(up, s->camera_yaw), su_quatf_axis_angle(right, -0.75f));
     f.camera.rot = look;
-    f.camera.pos = su_wpos((double)s->x + 9.0 * sin((double)s->camera_yaw) + (double)bump, 9.0, (double)s->z + 9.0 * cos((double)s->camera_yaw));
-    f.camera.fov_y = 0.95f;
+    f.camera.pos = su_wpos((double)s->x + 8.0 * sin((double)s->camera_yaw) + (double)bump, 8.2, (double)s->z + 8.0 * cos((double)s->camera_yaw));
+    f.camera.fov_y = 0.78f;
     f.camera.near_z = 0.1f;
     f.light.sun_dir.x = -0.45f;
     f.light.sun_dir.y = -0.75f;
     f.light.sun_dir.z = -0.48f;
     f.light.up = up;
-    f.light.sun_intensity = 1.6f;
+    f.light.sun_intensity = g.models ? 3.2f : 1.6f;
     f.light.sun_color.x = 1.0f;
     f.light.sun_color.y = 0.9f;
     f.light.sun_color.z = 0.75f;
@@ -488,7 +711,7 @@ static uint32_t draw(uint32_t width, uint32_t height, const SuTouchScreen *scree
     f.light.sky_horizon.y = 0.25f;
     f.light.sky_horizon.z = 0.4f;
     f.light.sky_nadir = f.light.sky_zenith;
-    f.light.ambient = 0.55f;
+    f.light.ambient = g.models ? 1.1f : 0.55f;
     f.light.exposure = 1.0f;
     f.post.flags = SU_POST_BLOOM;
     f.post.bloom_threshold = 1.2f;
@@ -517,8 +740,8 @@ static uint32_t draw(uint32_t width, uint32_t height, const SuTouchScreen *scree
                 if (s->blast_life <= 0.0f) {
                     continue;
                 }
-                at = su_wpos((double)s->blast_x, 0.8, (double)s->blast_z);
-                size = 2.2f;
+                at = su_wpos((double)s->blast_x, 0.9, (double)s->blast_z);
+                size = 1.4f;
                 color[0] = 1.0f;
                 color[1] = 2.5f;
                 color[2] = 5.0f;
@@ -638,6 +861,7 @@ static void setup_audio(int device) {
     (void)su_audio_clip_tone(SU_AUDIO_WAVE_NOISE, 400.0f, 0.08f, 48000, 0, &g.hit);
     (void)su_audio_clip_tone(SU_AUDIO_WAVE_SAW, 110.0f, 0.35f, 48000, 0, &g.blast);
     (void)su_audio_clip_tone(SU_AUDIO_WAVE_SQUARE, 90.0f, 0.15f, 48000, 0, &g.hurt);
+    (void)su_audio_clip_tone(SU_AUDIO_WAVE_NOISE, 200.0f, 0.04f, 48000, 0, &g.step);
     if (device) {
         if (su_audio_device_open(g.mixer, &g.audio, &info, message) == SU_OK) {
             su_app_log(g.app, SU_APP_LOG_INFO, "sound: %s, %u Hz", info.name, info.sample_rate);
@@ -699,6 +923,7 @@ static int run_window(void) {
         su_app_log(g.app, SU_APP_LOG_ERROR, "no renderer: %s", message);
         return 77;
     }
+    load_models();
     (void)su_render_device(g.renderer, &gpu);
     memset(&info, 0, sizeof info);
     (void)su_window_info(g.window, &info);
@@ -770,7 +995,7 @@ static int run_window(void) {
         if (g.mixer != NULL) {
             su_audio_update(g.mixer);
         }
-        st = draw(ev.width, ev.height, &screen, ev.pixel_density);
+        st = draw(ev.width, ev.height, &screen, ev.pixel_density, g.paused ? 0.0f : (float)ticks * DT);
         if (st != SU_OK && st != SU_E_RESOURCE_LIMIT) {
             su_app_log(g.app, SU_APP_LOG_ERROR, "frame: %s (%s)", su_status_name(st), su_render_last_error(g.renderer));
             break;
@@ -803,7 +1028,7 @@ static void finger(uint32_t device, uint32_t code, float x, float y, uint64_t ns
     (void)su_input_state_apply(&g.input, &e);
 }
 
-static int run_offscreen(const char *path, uint32_t frames, uint32_t width, uint32_t height) {
+static int run_offscreen(const char *path, uint32_t frames, uint32_t width, uint32_t height, int need_models) {
     SuRenderDesc rd = {0};
     SuTouchScreen screen = {0};
     SuInputState live;
@@ -822,6 +1047,7 @@ static int run_offscreen(const char *path, uint32_t frames, uint32_t width, uint
         printf("SKIP: no renderer: %s\n", message);
         return 77;
     }
+    load_models();
     screen.width = screen.safe_width = width;
     screen.height = screen.safe_height = height;
     screen.scale = unit;
@@ -857,7 +1083,7 @@ static int run_offscreen(const char *path, uint32_t frames, uint32_t width, uint
             g.game.health = 1.0f; /* the script has no eyes */
         }
         g.buzz = 0;
-        if (draw(width, height, &screen, 1.0f) != SU_OK) {
+        if (draw(width, height, &screen, 1.0f, DT) != SU_OK) {
             printf("frame %u: %s\n", i, su_render_last_error(g.renderer));
             return 1;
         }
@@ -870,6 +1096,22 @@ static int run_offscreen(const char *path, uint32_t frames, uint32_t width, uint
         if (bad) {
             printf("FAIL: the scripted fingers did not do what they should\n");
         }
+    }
+    if (g.models) {
+        for (i = 0; i < MODELS; i++) {
+            if (su_render_pak_state(g.renderer, &g.model[i].gpu) != SU_RENDER_STATE_READY) {
+                printf("FAIL: model %u did not reach the GPU: %s\n", i, su_render_last_error(g.renderer));
+                bad = 1;
+            }
+        }
+        printf("%u footsteps\n", g.steps);
+        if (frames >= 600u && (g.steps < frames / 40u || g.steps > frames / 6u)) {
+            printf("FAIL: the hero's feet do not keep time\n");
+            bad = 1;
+        }
+    } else if (need_models) {
+        printf("FAIL: the models are missing\n");
+        bad = 1;
     }
     image = malloc((size_t)width * height * 4u);
     if (image == NULL || su_render_readback(g.renderer, image, (size_t)width * height * 4u) != SU_OK ||
@@ -886,16 +1128,18 @@ SU_APP_MAIN(argc, argv) {
     unsigned frames = 900, width = 1200, height = 540;
     SuAppDesc ad = {0};
     char message[256];
-    int i, code;
+    int i, code, need_models = 0;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--offscreen") == 0 && i + 1 < argc) {
             offscreen = argv[++i];
+        } else if (strcmp(argv[i], "--models") == 0) {
+            need_models = 1;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc && sscanf(argv[i + 1], "%u", &frames) == 1) {
             i++;
         } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc && sscanf(argv[i + 1], "%ux%u", &width, &height) == 2) {
             i++;
         } else {
-            fprintf(stderr, "usage: mobile_demo [--offscreen FILE.ppm [--frames N] [--size WxH]]\n");
+            fprintf(stderr, "usage: mobile_demo [--offscreen FILE.ppm [--frames N] [--size WxH] [--models]]\n");
             return 2;
         }
     }
@@ -904,6 +1148,9 @@ SU_APP_MAIN(argc, argv) {
     ad.organisation = "Sutekh";
     ad.name = "mobile-demo";
     ad.flags = SU_APP_LOG_STDIO;
+#if defined(SU_DEMO_ASSETS)
+    ad.asset_dir = SU_DEMO_ASSETS; /* where the build put them */
+#endif
     if (su_app_create(&ad, &g.app, message) != SU_OK) {
         fprintf(stderr, "mobile_demo: %s\n", message);
         return 1;
@@ -919,7 +1166,7 @@ SU_APP_MAIN(argc, argv) {
     }
     new_game(&g.game, 20260101u);
     if (offscreen != NULL) {
-        code = run_offscreen(offscreen, frames, width, height);
+        code = run_offscreen(offscreen, frames, width, height, need_models);
     } else {
         load_progress();
         setup_audio(1);
@@ -930,7 +1177,8 @@ SU_APP_MAIN(argc, argv) {
     su_audio_clip_free(g.hit);
     su_audio_clip_free(g.blast);
     su_audio_clip_free(g.hurt);
-    su_render_destroy(g.renderer);
+    su_audio_clip_free(g.step);
+    close_models();
     su_window_destroy(g.window);
     su_app_destroy(g.app);
     return code;
