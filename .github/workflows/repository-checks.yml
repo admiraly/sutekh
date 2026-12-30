@@ -1,21 +1,58 @@
 # SPDX-FileCopyrightText: 2026 admiraly
 # SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+#
+# The thorough checks. quick-checks.yml is what every pull request waits for; here run
+#   before a merge  pull requests with the label "full-checks", and main after each merge: debug builds, the native tier,
+#                   the consumer build, the determinism matrix
+#   at night        when main changed since the last night, and every Sunday: all of that, and MSVC, the newest GCC, the
+#                   sanitizers and the reference interpreter
 name: Repository checks
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [labeled, synchronize, reopened]
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: repository-checks-${{ github.ref }}
+  group: repository-checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: What to run
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      merge: ${{ steps.scope.outputs.merge }}
+      night: ${{ steps.scope.outputs.night }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 50
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          merge=true
+          night=false
+          if [ "$EVENT" = workflow_dispatch ]; then night=true; fi
+          if [ "$EVENT" = schedule ]; then
+            if [ "$(date -u +%u)" = 7 ] || [ -n "$(git log --since='25 hours ago' --format=%h)" ]; then night=true; else merge=false; fi
+          fi
+          printf 'merge=%s\nnight=%s\n' "$merge" "$night" | tee -a "$GITHUB_OUTPUT"
+
   validate:
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +87,8 @@ jobs:
 
   gcc16:
     name: Linux GCC 16.2 -Werror
+    needs: scope
+    if: needs.scope.outputs.night == 'true'
     runs-on: ubuntu-latest
     # The newest GCC release series (16.x point release) under the repository's -Werror policy, renderer and glTF
     # importer included; lavapipe draws the render tests.
@@ -79,13 +118,15 @@ jobs:
           python tools/bootstrap_sdl3_headers.py
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DSUTEKH_NATIVE=OFF -DSUTEKH_RENDER=ON -DSUTEKH_ASSET_IMPORT=ON
           # -k 0: report every file that fails, not just the first
-          cmake --build build -j 2 -- -k 0
-          ctest --test-dir build --output-on-failure -j 2
+          cmake --build build -j 4 -- -k 0
+          ctest --test-dir build --output-on-failure -j 4
           # The demo's offscreen digest in the log (demo_offscreen_rollback enforces the pinned value)
           build/space_demo --offscreen build/space_demo_ci.ppm --frames 240 --rollback-check | grep -E '^(digest|shadow world|frames drawn)'
 
   runtime:
     name: Linux checked runtime
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -108,19 +149,22 @@ jobs:
       - name: Configure checked reference runtime
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSUTEKH_NATIVE=OFF -DSUTEKH_RENDER=ON -DSUTEKH_ASSET_IMPORT=ON
       - name: Build runtime and test executables
-        run: cmake --build build -j 2
+        run: cmake --build build -j 4
       - name: Run runtime regression suite
-        run: ctest --test-dir build --output-on-failure -j 2
+        run: ctest --test-dir build --output-on-failure -j 4
         env:
           SUTEKH_REQUIRE_VALIDATION: '1'
       - name: Run runtime regression suite on the reference VM tier
+        if: needs.scope.outputs.night == 'true'
         # The planned VM tier is the default; this keeps the reference interpreter covered end to end.
-        run: ctest --test-dir build --output-on-failure -j 2
+        run: ctest --test-dir build --output-on-failure -j 4
         env:
           SUTEKH_VM_TIER: reference
 
   consumer:
     name: Submodule consumer (add_subdirectory, CMake 3.21.4 and 4.3)
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     # tests/consumer includes Sutekh with add_subdirectory and checks that ctest lists only its own tests, that an
     # engine-internal header does not compile from consumer code, that Sutekh::host links and runs, that engine
@@ -160,6 +204,8 @@ jobs:
 
   runtime-native:
     name: Linux native tier (AsmJit, SUTEKH_NATIVE=ON)
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -178,12 +224,14 @@ jobs:
       - name: Configure native tier
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSUTEKH_NATIVE=ON
       - name: Build runtime, native backend and test executables
-        run: cmake --build build -j 2
+        run: cmake --build build -j 4
       - name: Run runtime and native regression suite
-        run: ctest --test-dir build --output-on-failure -j 2
+        run: ctest --test-dir build --output-on-failure -j 4
 
   sanitizers:
     name: Linux clang ASan+UBSan (native ${{ matrix.native }})
+    needs: scope
+    if: needs.scope.outputs.night == 'true'
     runs-on: ubuntu-latest
     # Issue 148: Debug, -fsanitize=address,undefined with no recovery (cmake/SutekhSanitizers.cmake), the default
     # build and the AsmJit native tier. Every instrumented process (tests, supervisor, workers, disposable
@@ -233,6 +281,8 @@ jobs:
 
   runtime-windows:
     name: Windows checked runtime
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -253,12 +303,14 @@ jobs:
       - name: Configure checked reference runtime
         run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DSUTEKH_NATIVE=OFF -DSUTEKH_RENDER=ON -DSUTEKH_ASSET_IMPORT=ON
       - name: Build runtime and test executables
-        run: cmake --build build -j 2
+        run: cmake --build build -j 4
       - name: Run runtime regression suite
-        run: ctest --test-dir build --output-on-failure -j 2
+        run: ctest --test-dir build --output-on-failure -j 4
 
   runtime-windows-msvc:
     name: Windows MSVC cl /W4 /WX
+    needs: scope
+    if: needs.scope.outputs.night == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -278,9 +330,9 @@ jobs:
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2]) } }
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_BUILD_TYPE=Debug -DSUTEKH_NATIVE=OFF -DSUTEKH_RENDER=OFF
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          cmake --build build -j 2
+          cmake --build build -j 4
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          ctest --test-dir build --output-on-failure -j 2
+          ctest --test-dir build --output-on-failure -j 4
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
   # Determinism matrix (docs/DETERMINISM_MATRIX.md, issue #141): the same workloads on optimized builds of each
@@ -290,6 +342,8 @@ jobs:
   # other OS: Windows plays Linux GCC and Linux Clang, Linux plays every Windows leg.
   determinism-linux:
     name: Determinism matrix, Linux ${{ matrix.cc }} Release (native tier)
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -314,9 +368,9 @@ jobs:
       - name: Configure (compiler pinned by tests/determinism/ci_compilers.txt) and build the matrix targets
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_BUILD_TYPE=Release -DSUTEKH_NATIVE=ON -DSUTEKH_RENDER=OFF -DSUTEKH_DET_COMPILER_LEG=linux-${{ matrix.cc }}
-          cmake --build build -j 2 --target det_matrix det_matrix_dll det_op_list test_det_regress racer_microcosm sutekh
+          cmake --build build -j 4 --target det_matrix det_matrix_dll det_op_list test_det_regress racer_microcosm sutekh
       - name: Run the determinism tests (four tier modes, DLL, op coverage, regression fixtures, RTS engine)
-        run: ctest --test-dir build --output-on-failure -j 2 -R "^determinism_"
+        run: ctest --test-dir build --output-on-failure -j 4 -R "^determinism_"
       - name: Write manifests (static and DLL) and replays
         run: |
           mkdir -p det-out/replays
@@ -331,7 +385,8 @@ jobs:
 
   determinism-windows:
     name: Determinism matrix, Windows ${{ matrix.name }} Release
-    needs: determinism-linux
+    needs: [scope, determinism-linux]
+    if: needs.scope.outputs.merge == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -376,9 +431,9 @@ jobs:
           }
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }} "-DCMAKE_CXX_COMPILER=$cxx" -DCMAKE_BUILD_TYPE=Release -DSUTEKH_NATIVE=${{ matrix.native }} -DSUTEKH_RENDER=OFF -DSUTEKH_DET_COMPILER_LEG=${{ matrix.leg }}
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          cmake --build build -j 2 --target det_matrix det_matrix_dll det_op_list test_det_regress racer_microcosm sutekh
+          cmake --build build -j 4 --target det_matrix det_matrix_dll det_op_list test_det_regress racer_microcosm sutekh
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          ctest --test-dir build --output-on-failure -j 2 -R "^determinism_"
+          ctest --test-dir build --output-on-failure -j 4 -R "^determinism_"
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -407,7 +462,8 @@ jobs:
 
   determinism-play-windows-on-linux:
     name: Determinism matrix, Windows replays played on Linux GCC (every tier)
-    needs: determinism-windows
+    needs: [scope, determinism-windows]
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -421,7 +477,7 @@ jobs:
           python -m pip install -r tools/requirements-dev.txt
           python tools/bootstrap_asmjit.py
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DSUTEKH_NATIVE=ON -DSUTEKH_RENDER=OFF -DSUTEKH_DET_COMPILER_LEG=linux-gcc
-          cmake --build build -j 2 --target det_matrix
+          cmake --build build -j 4 --target det_matrix
           python3 -I tests/determinism/gen_workloads.py fixtures --out build/det_fixtures
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -435,9 +491,33 @@ jobs:
             done
           done
 
+  determinism-arm64:
+    name: Determinism matrix, Linux ARM64 Release (VM tiers)
+    needs: scope
+    if: needs.scope.outputs.merge == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned test dependencies
+        run: |
+          python -m pip install -r tools/requirements-dev.txt
+          gcc --version
+      - name: Build the matrix targets
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DSUTEKH_NATIVE=OFF -DSUTEKH_RENDER=OFF
+          cmake --build build -j 4 --target det_matrix det_matrix_dll det_op_list test_det_regress racer_microcosm sutekh
+      - name: Run the determinism tests against the x86-64 expectation
+        run: ctest --test-dir build --output-on-failure -j 4 -R "^determinism_"
+
   determinism-compare:
     name: Determinism matrix, every manifest against the expectation
-    needs: [determinism-linux, determinism-windows]
+    needs: [scope, determinism-linux, determinism-windows]
+    if: needs.scope.outputs.merge == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

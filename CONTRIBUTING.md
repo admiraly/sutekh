@@ -27,6 +27,10 @@ Run the appropriate checks. For package/documentation changes:
 .\.venv\Scripts\python.exe tools/check_repository_license.py
 ```
 
+Every push to a pull request runs the quick checks. When the work is ready to be
+merged, add the label `full-checks`; the thorough checks must pass before the
+merge ([CI policy](docs/BUILD_AND_VALIDATION.md#6-ci-policy)).
+
 Native changes also need targeted compilation and relevant execution tests.
 Report checks actually run, failures, and unrun checks. Timing targets are not
 benchmark results. Preserve the architecture and specification contracts.

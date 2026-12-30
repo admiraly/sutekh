@@ -58,6 +58,19 @@ Prefer the existing build tool's dependency graph to a second incomplete hand-ma
 
 Use public-repository standard GitHub-hosted runners for correctness and build checks where appropriate. Standard public-repository runner usage is free under GitHub's documented policy, while larger runners are charged; concurrency, storage, execution, and other service limits still apply [S08, S09]. Therefore CI is neither unlimited parallel capacity nor a subsecond interactive loop.
 
+Three levels, so that a pull request waits minutes and nothing is left unchecked:
+
+| When | Workflow | What |
+| --- | --- | --- |
+| Every push to a pull request | `quick-checks.yml` | The whole suite, optimized, on Linux (native tier, renderer with validation layer, importer) and Windows; the determinism matrix with 120 ticks per workload; specs, tools, licences. Text-only changes skip the builds |
+| Before a merge: label `full-checks`; also after every merge to `main` | `repository-checks.yml` | Debug builds on Linux and Windows, the native tier, the consumer build, the determinism matrix at full length on every platform |
+| Every night if `main` changed, every Sunday, and by hand | `repository-checks.yml` | All of that, and MSVC, the newest GCC, ASan and UBSan, the suite on the reference interpreter |
+
+Keep the first level under five minutes. When it grows, look for the slow step first: in December 2026 compiling took half a
+minute per job and the tests ten to thirty, because unoptimized builds interpreted the same workloads in many jobs. A test
+moves to a later level only when it cannot be made fast, and is never dropped. A failure of a later level is repaired before
+other work is merged.
+
 Use affected-target selection, grouped matrices, dependency caches, artifact retention limits, and cancellation of superseded runs. Pin third-party actions by reviewed immutable revisions. Never expose secrets or persistent personal machines to untrusted pull-request code. A dedicated performance runner accepts only authorized trusted workloads and does not use broad privileges merely to obtain counters.
 
 Do not provision paid larger/GPU runners, change billing settings, or assume existing IBM/Vast credits remain active without authorization and verification.
