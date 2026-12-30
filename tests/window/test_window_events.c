@@ -421,7 +421,11 @@ static void test_missing_backend(void) {
     size_t required = 42u;
     desc.struct_size = sizeof desc;
     desc.width = desc.height = 64u;
+#if defined(_WIN32)
+    CHECK(_putenv("SUTEKH_SDL3_LIBRARY=sutekh-test-intentionally-missing-SDL3.dll") == 0);
+#else
     CHECK(setenv("SUTEKH_SDL3_LIBRARY", "/dev/null/sutekh-missing-SDL3.so", 1) == 0);
+#endif
     CHECK(su_window_create(&desc, &w, message) == SU_E_UNSUPPORTED_METHOD && w == NULL && message[0] != '\0');
     CHECK(su_window_set_text_input(w, 1) == SU_E_UNSUPPORTED_METHOD);
     CHECK(su_window_set_clipboard_text(w, "hello") == SU_E_UNSUPPORTED_METHOD);
