@@ -1521,6 +1521,188 @@ uint32_t su_net_peer_rejoin(SuNetSession *s, uint32_t peer, const SuNetAddr *add
     ps->last_bye_tick = SU_NET_TICK_NONE;
     snapshot_input_baseline(ps, baseline);
     s->peers[peer].addr = *addr;
+    s->peers[peer].enabled = 1u;
+    return SU_OK;
+}
+
+uint32_t su_net_peer_detach(SuNetSession *s, uint32_t peer) {
+    SuNetPeerState *ps;
+    if (s == NULL || peer >= s->peer_count || peer == s->local_peer) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (snapshot_pending(&s->snapshot) && s->snapshot.peer == peer) {
+        (void)su_net_snapshot_cancel(s);
+    }
+    ps = &s->peers_state[peer];
+    memset(ps, 0, sizeof *ps);
+    ps->status = SU_NET_PEER_DISCONNECTED;
+    ps->local_ack_tick = SU_NET_TICK_NONE;
+    ps->remote_ack_tick = SU_NET_TICK_NONE;
+    ps->highest_rx_tick = SU_NET_TICK_NONE;
+    ps->last_bye_tick = SU_NET_TICK_NONE;
+    s->peers[peer].enabled = 0u;
+    return SU_OK;
+}
+
+/* ---------- deterministic payload compression (RLE + short back-reference) ---------- */
+
+#define SU_NET_CMP_MAGIC_LEN 8u
+#define SU_NET_CMP_HDR_LEN 12u
+static const uint8_t k_su_net_cmp_magic[SU_NET_CMP_MAGIC_LEN] = {'S', 'U', 'C', 'M', 'P', '1', 0u, 0u};
+
+size_t su_net_compress_bound(size_t src_len) {
+    /* Worst case: header + 1 literal-run tag per 128 bytes. */
+    return SU_NET_CMP_HDR_LEN + src_len + (src_len / 128u) + 2u;
+}
+
+uint32_t su_net_compress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len) {
+    const uint8_t *in = (const uint8_t *)src;
+    uint8_t *out = (uint8_t *)dst;
+    size_t ip = 0u;
+    size_t op = SU_NET_CMP_HDR_LEN;
+
+    if (out_len == NULL || (src == NULL && src_len > 0u) || (dst == NULL && dst_cap > 0u)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (src_len > UINT32_MAX || dst_cap < SU_NET_CMP_HDR_LEN) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    memcpy(out, k_su_net_cmp_magic, SU_NET_CMP_MAGIC_LEN);
+    out[8] = (uint8_t)(src_len & 0xFFu);
+    out[9] = (uint8_t)((src_len >> 8u) & 0xFFu);
+    out[10] = (uint8_t)((src_len >> 16u) & 0xFFu);
+    out[11] = (uint8_t)((src_len >> 24u) & 0xFFu);
+
+    while (ip < src_len) {
+        /* 1. Check RLE run (same byte repeated >= 4 times, up to 67 bytes): token 0x80 | (len - 4). */
+        size_t run = 1u;
+        while (ip + run < src_len && run < 67u && in[ip + run] == in[ip]) {
+            run++;
+        }
+        if (run >= 4u) {
+            if (op + 2u > dst_cap) {
+                return SU_E_RESOURCE_LIMIT;
+            }
+            out[op++] = (uint8_t)(0x80u | (uint8_t)(run - 4u));
+            out[op++] = in[ip];
+            ip += run;
+            continue;
+        }
+        /* 2. Check short LZ match within last 255 bytes (len 4..67): token 0xC0 | (len - 4), offset 1..255. */
+        size_t best_len = 0u;
+        size_t best_off = 0u;
+        size_t max_off = ip < 255u ? ip : 255u;
+        if (src_len - ip >= 4u && max_off > 0u) {
+            size_t off;
+            for (off = 1u; off <= max_off; off++) {
+                if (in[ip - off] == in[ip] && in[ip - off + 1u] == in[ip + 1u] &&
+                    in[ip - off + 2u] == in[ip + 2u] && in[ip - off + 3u] == in[ip + 3u]) {
+                    size_t ml = 4u;
+                    while (ip + ml < src_len && ml < 67u && in[ip - off + ml] == in[ip + ml]) {
+                        ml++;
+                    }
+                    if (ml > best_len) {
+                        best_len = ml;
+                        best_off = off;
+                        if (ml == 67u) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (best_len >= 4u) {
+            if (op + 2u > dst_cap) {
+                return SU_E_RESOURCE_LIMIT;
+            }
+            out[op++] = (uint8_t)(0xC0u | (uint8_t)(best_len - 4u));
+            out[op++] = (uint8_t)best_off;
+            ip += best_len;
+            continue;
+        }
+        /* 3. Literal run (1..128 bytes): token 0x00 | (len - 1), followed by len literal bytes. */
+        {
+            size_t lit_start = ip;
+            size_t lit_len = 0u;
+            while (ip < src_len && lit_len < 128u) {
+                if (ip + 3u < src_len && in[ip] == in[ip + 1u] && in[ip] == in[ip + 2u] && in[ip] == in[ip + 3u]) {
+                    break;
+                }
+                ip++;
+                lit_len++;
+            }
+            if (op + 1u + lit_len > dst_cap) {
+                return SU_E_RESOURCE_LIMIT;
+            }
+            out[op++] = (uint8_t)(lit_len - 1u);
+            memcpy(out + op, in + lit_start, lit_len);
+            op += lit_len;
+        }
+    }
+
+    *out_len = op;
+    return SU_OK;
+}
+
+uint32_t su_net_decompress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len) {
+    const uint8_t *in = (const uint8_t *)src;
+    uint8_t *out = (uint8_t *)dst;
+    size_t ip = SU_NET_CMP_HDR_LEN;
+    size_t op = 0u;
+    uint32_t expected;
+
+    if (out_len == NULL || src == NULL || (dst == NULL && dst_cap > 0u)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    if (src_len < SU_NET_CMP_HDR_LEN || memcmp(in, k_su_net_cmp_magic, SU_NET_CMP_MAGIC_LEN) != 0) {
+        return SU_E_PARSE;
+    }
+    expected = (uint32_t)in[8] | ((uint32_t)in[9] << 8u) | ((uint32_t)in[10] << 16u) | ((uint32_t)in[11] << 24u);
+    if (expected > dst_cap) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+
+    while (ip < src_len) {
+        uint8_t tag = in[ip++];
+        if ((tag & 0x80u) == 0u) {
+            size_t len = (size_t)(tag & 0x7Fu) + 1u;
+            if (ip + len > src_len || op + len > expected) {
+                return SU_E_PARSE;
+            }
+            memcpy(out + op, in + ip, len);
+            ip += len;
+            op += len;
+        } else if ((tag & 0x40u) == 0u) {
+            size_t len = (size_t)(tag & 0x3Fu) + 4u;
+            uint8_t val;
+            if (ip >= src_len || op + len > expected) {
+                return SU_E_PARSE;
+            }
+            val = in[ip++];
+            memset(out + op, val, len);
+            op += len;
+        } else {
+            size_t len = (size_t)(tag & 0x3Fu) + 4u;
+            size_t off;
+            size_t i;
+            if (ip >= src_len) {
+                return SU_E_PARSE;
+            }
+            off = in[ip++];
+            if (off == 0u || off > op || op + len > expected) {
+                return SU_E_PARSE;
+            }
+            for (i = 0u; i < len; i++) {
+                out[op + i] = out[op - off + i];
+            }
+            op += len;
+        }
+    }
+
+    if (op != expected) {
+        return SU_E_PARSE;
+    }
+    *out_len = op;
     return SU_OK;
 }
 

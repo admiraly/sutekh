@@ -84,8 +84,13 @@ add_test(NAME world_acct COMMAND test_world_acct)
 endif() # SUTEKH_BUILD_TESTS
 # ---- END M3-08a exact accounting ----
 
-add_library(su_ir STATIC src/ir/su_sha256.c src/ir/su_json.c src/ir/su_lir.c)
+add_library(su_util STATIC src/ir/su_sha256.c src/ir/su_json.c)
+target_include_directories(su_util PUBLIC "${SUTEKH_CONTRACT_INCLUDE}" PRIVATE src)
+sutekh_apply_warnings(su_util)
+
+add_library(su_ir STATIC src/ir/su_lir.c)
 target_include_directories(su_ir PUBLIC src "${SUTEKH_CONTRACT_INCLUDE}")
+target_link_libraries(su_ir PUBLIC su_util)
 sutekh_apply_warnings(su_ir)
 
 if(SUTEKH_BUILD_TESTS)
@@ -729,7 +734,7 @@ target_compile_definitions(sutekh_host PRIVATE SUTEKH_HOST_BUILD SUTEKH_VERSION_
                            PUBLIC SUTEKH_HOST_DLL)
 target_link_libraries(sutekh_host PRIVATE su_vm su_world su_ents su_ir su_jobs su_cmdq su_platform)
 set_target_properties(sutekh_host PROPERTIES C_VISIBILITY_PRESET hidden)
-set_target_properties(su_vm su_world su_ents su_ir su_jobs su_cmdq su_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(su_vm su_world su_ents su_util su_ir su_jobs su_cmdq su_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 sutekh_apply_warnings(sutekh_host)
 if(SUTEKH_BUILD_TESTS)
 add_executable(test_host tests/host/test_host.c)

@@ -32,6 +32,7 @@ typedef struct SuUi SuUi;
 #define SU_UI_FOCUSED 8u
 #define SU_UI_CHANGED 16u
 #define SU_UI_SUBMITTED 32u
+#define SU_UI_NAV_FOCUSED 64u
 
 typedef struct SuUiSize {
     uint32_t mode;
@@ -95,8 +96,11 @@ uint32_t su_ui_init(void *memory, size_t bytes, uint32_t max_nodes, SuUi **out);
  * SU_* status codes. After an error during declaration, end discards the frame. */
 uint32_t su_ui_begin(SuUi *ui, const SuUiFrame *frame);
 uint32_t su_ui_push(SuUi *ui, const SuUiNode *node);
+uint32_t su_ui_push_uv(SuUi *ui, const SuUiNode *node, const float uv_rect[4]);
 uint32_t su_ui_pop(SuUi *ui);
 uint32_t su_ui_add(SuUi *ui, const SuUiNode *node);
+uint32_t su_ui_add_uv(SuUi *ui, const SuUiNode *node, const float uv_rect[4]);
+uint32_t su_ui_line(SuUi *ui, float x0, float y0, float x1, float y1, float thickness, uint32_t rgba);
 
 /* Compute geometry, route input and optionally append ordered HUD batches. For geometry-only
  * use, pass NULL for hud, batches and batch_count with capacity zero. Otherwise hud must be
@@ -111,6 +115,8 @@ uint32_t su_ui_add(SuUi *ui, const SuUiNode *node);
 uint32_t su_ui_end(SuUi *ui, SuHud *hud, SuHudBatch *batches, uint32_t capacity, uint32_t *batch_count);
 uint32_t su_ui_result(const SuUi *ui, uint32_t id, SuUiResult *out);
 uint32_t su_ui_text_focus(const SuUi *ui);
+uint32_t su_ui_nav_focus(const SuUi *ui);
+uint32_t su_ui_set_nav_focus(SuUi *ui, uint32_t id);
 
 #ifdef __cplusplus
 }

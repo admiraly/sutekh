@@ -220,9 +220,18 @@ SU_NET_API uint32_t su_net_snapshot_apply(SuNetSession *s, struct SuHostError *e
 SU_NET_API uint32_t su_net_snapshot_status(const SuNetSession *s, uint32_t *state, uint32_t *result);
 SU_NET_API uint32_t su_net_snapshot_cancel(SuNetSession *s);
 
-/* Admit a replacement connection to an existing slot. The lobby must discard datagrams from
- * the old route before resetting the slot. Both directions start INPUT at baseline. */
+/* Admit a replacement connection to an existing slot (also enables a previously detached/empty slot).
+ * The lobby must discard datagrams from the old route before resetting the slot. Both directions start
+ * INPUT at baseline. */
 SU_NET_API uint32_t su_net_peer_rejoin(SuNetSession *s, uint32_t peer, const SuNetAddr *addr, uint64_t baseline);
+/* Detach a remote peer slot immediately (disables it so remaining online peers continue without stalling;
+ * cancels any active snapshot transfer involving that peer). Zero-allocation. */
+SU_NET_API uint32_t su_net_peer_detach(SuNetSession *s, uint32_t peer);
+
+/* Deterministic, zero-allocation snapshot/save payload codec (8-byte magic + u32 raw_len header + RLE/LZ77). */
+SU_NET_API size_t su_net_compress_bound(size_t src_len);
+SU_NET_API uint32_t su_net_compress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len);
+SU_NET_API uint32_t su_net_decompress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len);
 
 /* Inspection helpers (zero-allocation). */
 SU_NET_API uint8_t su_net_is_ready(const SuNetSession *s);
