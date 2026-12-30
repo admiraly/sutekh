@@ -46,6 +46,11 @@ Recent integrated capabilities include:
   segments, clustering, voice policy, offline inspection/rendering, WAV/Ogg and
   PS-ADPCM assets, WASAPI, and SDL3 output on Linux and other non-Windows
   platforms.
+- **Character animation:** skeletons and clips cooked from glTF; layered playback
+  with crossfades, masks, additive poses, events, and root motion.
+- **Mobile (Android):** touch controls, app life cycle, safe areas, private storage,
+  packaged files, HTTPS, ASTC textures, a render path for tile-based GPUs, and
+  APK/AAB packaging without Gradle.
 - **Integration:** CMake consumer support with namespaced `Sutekh::*` targets,
   public-header isolation, optional dependency bootstrapping, sanitizer builds,
   cross-compiler determinism checks, and CI validation.
@@ -115,6 +120,7 @@ platform clocks. Engine-internal directories remain private to consumers.
 - [Build and validation](docs/BUILD_AND_VALIDATION.md) — supported build lanes
   and evidence rules.
 - [Rendering and assets](docs/RENDERING_AND_ASSETS.md) — content and GPU path.
+- [Mobile](docs/MOBILE.md) — building, packaging and shipping for Android.
 - [Event audio](docs/EVENT_AUDIO_INTEGRATION.md) — integrated audio runtime.
 - [Multi-table worlds](docs/MULTI_TABLE_WORLDS.md) — world/table model.
 - [Determinism and BFME](docs/DETERMINISM_AND_BFME.md) — compatibility scope

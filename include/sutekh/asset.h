@@ -612,9 +612,10 @@ typedef struct SuAssetCookReport {
  * has a mesh becomes a model node with its flattened world transform; nodes named "<base>_LOD<n>" are grouped as
  * LODs of "<base>" (or "<base>_LOD0"); nodes with a mirroring transform use a winding-flipped copy of their mesh.
  * Skins and animated nodes become one skeleton, "<asset>/skeleton", and every animation a clip on it, from its first key
- * to its last, evenly resampled at the file's own key rate (30 a second when keys are sparse, 60 at most). A mesh without a skin that hangs from a joint or an animated node moves with it, as if
- * skinned to it alone. A text property "events" in an animation's extras (in Blender: a custom property of the action),
- * such as "hit 0.32, step 0.5", gives the clip its named moments, in seconds from its start.
+ * to its last, evenly resampled at the file's own key rate (30 a second when keys are sparse, 60 at most). A mesh
+ * without a skin that hangs from a joint or an animated node moves with it, as if skinned to it alone. A text property
+ * "events" in an animation's extras (in Blender: a custom property of the action), such as "hit 0.32, step 0.5", gives
+ * the clip its named moments, in seconds from its start.
  * Missing normals are computed flat (the glTF rule), missing tangents from UVs. Images: PNG and JPEG (decoded to
  * RGBA8, mips generated with an sRGB-correct box filter for colour slots), KTX2 with RGBA8, BCn or ASTC data and no
  * supercompression. Status: SU_E_UNSUPPORTED_METHOD when built without the importer, SU_E_IO, SU_E_PARSE (with the

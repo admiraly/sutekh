@@ -1,5 +1,23 @@
 # Implementation status
 
+## Mobile (Android), character animation, ASTC — 30 December 2026
+
+One program source builds for Windows and Android (arm64-v8a and x86_64, API level 29 or later). New or extended:
+touch contacts and on-screen controls (`sutekh/touch.h`, input API 5), the app life cycle, safe area and surface loss
+(`sutekh/window.h`, API 4), a render path for tile-based GPUs and a render scale (`sutekh/render.h`, API 19), private
+storage, packaged files, device facts and pacing (`sutekh/app.h`), HTTPS through WinHTTP and HttpURLConnection
+(`sutekh/http.h`), ASTC cooking and sampling, skeletons and clips from glTF (pack types 6 and 7) with `sutekh/anim.h`, and
+`tools/android_package.py`, which makes signed APK and AAB files. How to use it: [MOBILE.md](MOBILE.md).
+
+Checked on Windows 11 (llvm-mingw Clang, Intel Arc Graphics): 218 tests, none failed, 2 skipped (`path_fifo`,
+`containment`: not applicable on Windows); the 22 `render_*` tests again with the Vulkan validation layer required, 0
+errors and 0 warnings; the demo for 120 frames under the layer, no messages. Both Android builds complete, and
+`tests/tools/test_android_package.py` makes and inspects an APK and an AAB with them.
+
+Not run: the app on an Android device or emulator, so touch, life cycle, storage, HTTPS and native ASTC sampling there are
+built but unproven; Linux and macOS builds of these changes; sanitizer builds; the determinism matrix across compilers;
+frame time and heat on a phone. Not implemented: iOS, store billing, push messages, HTTPS on Linux.
+
 ## 64-bit lanes in a cross-table target set — 27 October 2026 (issue 182)
 
 A registered host operator whose target set (descriptor version 4, `SuHostOperatorDesc.target_fields`) contains a

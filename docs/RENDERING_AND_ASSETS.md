@@ -280,6 +280,43 @@ Imports run in isolated bounded workers. Malformed or hostile files cannot write
 
 Budget CPU staging, upload bandwidth, GPU memory peak, and resource retirement. Replacing a large texture can temporarily need both old and new allocations. A live asset edit is allowed to be rejected or deferred for insufficient resources.
 
+### Compressed textures for phones
+
+Desktop GPUs sample BC1 to BC7, phone GPUs ASTC. `asset_cook` writes either from the same PNG, JPEG or glTF source:
+
+| Option | Colour, masks | Normal maps | Bits per texel |
+| --- | --- | --- | --- |
+| none | RGBA8 | RGBA8 | 32 |
+| `--bc` | BC1, BC3 with alpha | BC5 | 4 or 8 |
+| `--astc` | ASTC 6x6 | ASTC 4x4, two channels | 3.56 or 8 |
+| `--astc-4x4` | ASTC 4x4 | ASTC 4x4, two channels | 8 |
+
+`SuRenderDeviceInfo.bc_textures` and `astc_textures` say what the device samples. The renderer unpacks 8-bit blocks to RGBA8 on the
+CPU for a device that cannot sample them, so that a pack made for phones can be looked at on a desktop: the picture is the same,
+the memory 4 to 9 times as much. The encoder (`su_asset_astc_encode`) is deterministic and part of `su_asset`; for a finer
+result, encode with another tool and bring the texture as KTX2 (ASTC 4x4 or 6x6), which is taken over block by block.
+
+### Skeletons and animation clips
+
+Cooking a glTF file with skins or animations adds two kinds of resources to the pack:
+
+- `<asset>/skeleton` (type 6): the joints, parents first, and for every skin the matrices from model space into the joints.
+- `<asset>/anim/<animation>` (type 7): one clip, evenly resampled, with rotations in 16 bits, and only for joints that move.
+
+`sutekh/anim.h` plays them: layers with masks, crossfades, additive poses, loops, events, and the way the root joint covers,
+either left in the pose or handed to the game. It produces the matrices for `SuRenderFrameDesc.skin_matrices`. One palette serves a
+whole model; meshes without a skin ignore it. A sword that hangs from the hand joint needs nothing special: it is cooked as if
+skinned to that joint. `su_anim_place` gives the place of a joint for effects.
+
+Named moments, such as the blow of an attack or a footstep, are a text property `events` of the animation: `"hit 0.32, step 0.5"`,
+in seconds. In Blender it is a custom property of the action.
+
+Animation is presentation. Its floats differ in the last digits between machines and must not decide anything in the
+simulation. Take the time of a blow from the clip when the content is built, and put it into the game's data as ticks.
+
+Limits: 256 joints and 256 binds per file (a larger rig is cooked without its skin, with a warning), animations in the same file as
+the mesh, no morph targets, and four joints per vertex.
+
 ## 5. BFME assets
 
 The compatibility adapter reads original assets from a configured local installation. Importer tests use synthetic/minimal redistributable fixtures in public CI. Do not commit original archives, extracted textures/models/audio, or user-installation paths. Unknown format behavior is tracked as a compatibility gap with evidence.
