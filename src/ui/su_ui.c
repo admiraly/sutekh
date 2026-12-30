@@ -158,8 +158,8 @@ static bool size_valid(SuUiSize size) {
 
 static Clay_SizingAxis sizing(SuUiSize size, float intrinsic) {
     switch (size.mode) {
-        case SU_UI_FIT: return CLAY_SIZING_FIT(fmaxf(size.value, intrinsic));
-        case SU_UI_GROW: return CLAY_SIZING_GROW(fmaxf(size.value, intrinsic));
+        case SU_UI_FIT: return CLAY_SIZING_FIT(fmaxf(size.value, intrinsic), 0.0f); /* 0: no maximum */
+        case SU_UI_GROW: return CLAY_SIZING_GROW(fmaxf(size.value, intrinsic), 0.0f);
         case SU_UI_FIXED: return CLAY_SIZING_FIXED(size.value);
         default: return CLAY_SIZING_PERCENT(size.value);
     }

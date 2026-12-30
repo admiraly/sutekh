@@ -238,6 +238,8 @@ typedef struct Frame {
     Buffer sprites;
     VkDescriptorPool sprite_pool;
     Buffer ubo;           /* FrameUbo */
+    Buffer skin_ssbo;     /* per-frame joint palette (SuMat4f[]) */
+    uint32_t skin_cap;    /* capacity of skin_ssbo in SuMat4f matrices */
     Buffer staging;       /* upload_budget bytes */
     VkDescriptorSet frame_set;
     uint64_t serial;      /* serial of the submission that used this slot last */
@@ -268,18 +270,22 @@ typedef struct MeshRes {
     Buffer vb;
     Buffer ib;
     Buffer cb;                /* optional per-vertex color buffer (SU_ASSET_MESH_COLOR_VERSION) */
+    Buffer skin_vb;
     uint32_t vertex_count;
     uint32_t index_count;
     uint32_t sub_count;
     int has_color;
+    uint32_t is_skinned;
+    uint32_t joint_count;
     SubGpu *subs;
     float center[3];
     float radius;
     const uint8_t *src_v;
     const uint8_t *src_i;
     const uint8_t *src_c;
+    const uint8_t *src_skin;
     uint8_t *owned;           /* SU_RENDER_UPLOAD_COPY */
-    uint64_t done;            /* bytes uploaded (vertices, indices, then colors) */
+    uint64_t done;            /* bytes uploaded (vertices, indices, then colors or skin) */
 } MeshRes;
 
 typedef struct TexRes {
@@ -393,11 +399,13 @@ typedef struct DrawInstance {
     float emission[4];        /* scalar intensity in x, RGB tint in yzw */
     uint32_t light_mask[4];
     float paint[4];           /* RGB colour and one-based layer index (0 = disabled) */
+    uint32_t skin[4];         /* first joint matrix and joint count (0 = bind pose), then two zeros */
 } DrawInstance;
 
-_Static_assert(sizeof(DrawInstance) == 112u, "DrawInstance vertex stride");
+_Static_assert(sizeof(DrawInstance) == 128u, "DrawInstance vertex stride");
 _Static_assert(offsetof(DrawInstance, emission) == 64u, "DrawInstance emission offset");
 _Static_assert(offsetof(DrawInstance, paint) == 96u, "DrawInstance paint offset");
+_Static_assert(offsetof(DrawInstance, skin) == 112u, "DrawInstance skin offset");
 
 typedef struct FrameUbo {
     float view_proj[16];
@@ -478,9 +486,10 @@ typedef struct FxQuad {
 
 /* One caster of the shadow pass: an instance of a submesh. */
 typedef struct ShadowItem {
-    uint64_t key;             /* mesh << 16 | submesh */
+    uint64_t key;             /* cascade << 56 | skinned << 55 | mesh << 16 | submesh */
     uint32_t mesh;
     uint32_t sub;
+    uint32_t skinned;
     DrawInstance inst;
 } ShadowItem;
 
@@ -492,6 +501,7 @@ typedef struct DrawItem {
     uint32_t mat;             /* resource index, or UINT32_MAX for the default material */
     uint32_t pipe;
     uint32_t kind;            /* 0: PBR-lite, 1: layered paint, 2: unlit FX, 3: stylized toon */
+    uint32_t skinned;         /* 1: vertex buffers include skin_vb */
     float dist2;              /* blend sorting */
     uint32_t forced;          /* 1: opaque or masked material drawn in the blend pass because the instance tint is translucent */
     uint8_t colored;          /* 1: mesh has per-vertex color buffer (binding 2) */
@@ -552,9 +562,12 @@ struct SuRenderer {
     VkPipelineLayout skycube_layout;    /* frame, one cube sampler, SkyPush */
     VkPipeline pbr_pipe[PIPE_PBR_COUNT];
     VkPipeline pbr_color_pipe[PIPE_PBR_COUNT];
+    VkPipeline pbr_skinned_pipe[PIPE_PBR_COUNT];
     VkPipeline paint_pipe[PIPE_PBR_COUNT];
     VkPipeline toon_pipe[PIPE_PBR_COUNT];
     VkPipeline toon_color_pipe[PIPE_PBR_COUNT];
+    VkPipeline paint_skinned_pipe[PIPE_PBR_COUNT];
+    VkPipeline toon_skinned_pipe[PIPE_PBR_COUNT];
     VkDescriptorSetLayout paint_dsl;    /* paint samplers and the PaintUbo */
     VkDescriptorSetLayout toon_dsl;     /* 5 samplers and the ToonUbo */
     VkDescriptorSetLayout env_dsl;      /* one cube sampler */
@@ -640,6 +653,7 @@ struct SuRenderer {
     VkFormat shadow_format;
     VkRenderPass shadow_pass;
     VkPipeline shadow_pipe;
+    VkPipeline shadow_skinned_pipe;
     VkSampler shadow_sampler;           /* compare LESS_OR_EQUAL, clamp to border (lit) */
     VkImage shadow_img;
     VkDeviceMemory shadow_mem;

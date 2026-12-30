@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 17u
+#define SU_RENDER_API_VERSION 18u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -629,6 +629,20 @@ typedef struct SuRenderColoredMeshDesc {
     float radius;
     uint32_t flags;                    /* SU_RENDER_UPLOAD_COPY */
 } SuRenderColoredMeshDesc;
+typedef struct SuRenderSkinnedMeshDesc {
+    const SuAssetVertex *vertices;
+    uint32_t vertex_count;
+    const uint32_t *indices;
+    uint32_t index_count;
+    const SuAssetSubmesh *submeshes;   /* ranges and bounding spheres; their material ids are ignored */
+    uint32_t submesh_count;
+    const SuRenderHandle *materials;   /* per submesh, 0 = the default material; NULL = all default */
+    const SuAssetSkinVertex *skin;     /* per-vertex joints and weights (vertex_count entries) */
+    uint32_t joint_count;              /* 1..SU_ASSET_MAX_JOINTS */
+    float center[3];                   /* bounding sphere of the mesh */
+    float radius;
+    uint32_t flags;                    /* SU_RENDER_UPLOAD_COPY */
+} SuRenderSkinnedMeshDesc;
 
 typedef struct SuRenderTextureDesc {
     uint32_t width, height;
@@ -762,6 +776,8 @@ typedef struct SuRenderModelNode {
 SU_RENDER_API uint32_t su_render_mesh_create(SuRenderer *r, const SuRenderMeshDesc *d, SuRenderHandle *out);
 SU_RENDER_API uint32_t su_render_colored_mesh_create(SuRenderer *r, const SuRenderColoredMeshDesc *d,
                                                      SuRenderHandle *out);
+SU_RENDER_API uint32_t su_render_skinned_mesh_create(SuRenderer *r, const SuRenderSkinnedMeshDesc *d,
+                                                     SuRenderHandle *out);
 SU_RENDER_API uint32_t su_render_texture_create(SuRenderer *r, const SuRenderTextureDesc *d, SuRenderHandle *out);
 SU_RENDER_API uint32_t su_render_material_create(SuRenderer *r, const SuRenderMaterialDesc *d, SuRenderHandle *out);
 SU_RENDER_API uint32_t su_render_fx_material_create(SuRenderer *r, const SuRenderFxMaterialDesc *d, SuRenderHandle *out);
@@ -870,7 +886,8 @@ typedef struct SuRenderObject {
     float tint[4];                     /* multiplies base colour and alpha. tint[3] < 1 draws the object translucent\n                                        * whatever its material's alpha mode: in the blended pass (depth-tested, no\n                                        * depth write, back to front by node distance, after opaque and masked), with\n                                        * a masked material's cutoff not applied. tint[3] <= 0 or NaN: not drawn\n                                        * (counted in objects_culled). 1 = unchanged behaviour. */
     float emissive;                    /* multiplies emission; 1 = as authored */
     SuRenderHandle model;
-    uint32_t reserved[2];
+    uint32_t skin_offset;              /* first SuMat4f in SuRenderFrameDesc.skin_matrices for this object */
+    uint32_t skin_count;               /* joint matrices in the slice; 0 = bind pose / unskinned */
     float scale3[3];                   /* per-axis scale in the object's own frame, multiplying scale: the model is
                                         * scaled by scale * scale3 along its local x, y, z, then rotated by rot. All
                                         * zero = (1, 1, 1), uniform as before; otherwise each must be > 0. Normals use
@@ -1102,13 +1119,17 @@ typedef struct SuRenderFrameDesc {
      * The camera still needs its usual orientation, fov_y and near_z for the rest of the frame. */
     const SuMat4f *sprite_2d_projection;
     /* ---- API 17: an outdoor scene (sutekh/outdoor.h) drawn instead of this description's objects, effects and sky.
-     * Fields after this line need struct_size == sizeof(SuRenderFrameDesc). ---- */
+     * Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V17_SIZE. ---- */
     struct SuOutdoor *outdoor;         /* NULL: none */
     const struct SuOutdoorFrame *outdoor_frame;
+    /* ---- API 18: skeletal animation. Fields after this line need struct_size == sizeof(SuRenderFrameDesc). ---- */
+    const SuMat4f *skin_matrices;      /* per-frame joint palette (column-major 4x4 matrices); NULL when count is 0 */
+    uint32_t skin_matrix_count;
 } SuRenderFrameDesc;
 #define SU_RENDER_FRAME_DESC_V12_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, hud_batches))
 #define SU_RENDER_FRAME_DESC_V13_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, sprites_2d))
 #define SU_RENDER_FRAME_DESC_V16_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, outdoor))
+#define SU_RENDER_FRAME_DESC_V17_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, skin_matrices))
 
 /* Draws one camera-relative frame: procedural sky (or clear colour), PBR-lite opaque, masked and blended object
  * meshes, debug instances and lines, additive effects into an RGBA16F target; then tonemapping to the sRGB output

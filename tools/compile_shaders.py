@@ -26,16 +26,17 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT, "src", "render", "shaders")
 HEADER = os.path.join(ROOT, "src", "render", "su_render_shaders.h")
-SHADERS = ["mesh.vert", "mesh.frag", "line.vert", "line.frag", "pbr.vert", "pbr.frag", "fullscreen.vert", "sky.frag",
-           "post.frag", "hud.vert", "hud.frag", "hud_tex.frag", "fx.vert", "fx.frag",
-"bloom_down.frag", "bloom_up.frag", "post_bloom.frag", "paint.frag", "fx_tex_add.frag", "fx_tex_pm.frag",
-           "sky_cube.frag", "shadow.vert", "shadow.frag",
+SHADERS = ["mesh.vert", "mesh.frag", "line.vert", "line.frag", "pbr.vert", "pbr_skinned.vert", "pbr.frag",
+           "fullscreen.vert", "sky.frag", "post.frag", "hud.vert", "hud.frag", "hud_tex.frag", "fx.vert", "fx.frag",
+           "bloom_down.frag", "bloom_up.frag", "post_bloom.frag", "paint.frag", "fx_tex_add.frag", "fx_tex_pm.frag",
+           "sky_cube.frag", "shadow.vert", "shadow_skinned.vert", "shadow.frag",
            "env_prefilter.frag", "fx_layer.vert", "fx_mesh.vert", "haze.frag",
            "flame.vert", "flame.frag", "particles.comp", "distortion.frag", "distortion_resolve.frag",
            "sprite_2d.vert", "sprite_2d.frag",
-           "pbr_color.vert", "pbr_color.frag", "toon.vert", "toon_color.vert", "toon.frag"]
+           "pbr_color.vert", "pbr_color.frag", "toon.vert", "toon_color.vert", "toon_skinned.vert",
+           "toon.frag"]
 # Shared sources pulled in with #include (GL_GOOGLE_include_directive); their hashes are recorded too.
-INCLUDES = ["frame.glsl", "fx_layers.glsl", "point_lights.glsl"]
+INCLUDES = ["frame.glsl", "fx_layers.glsl", "point_lights.glsl", "skin.glsl"]
 SETS = [
     (SRC_DIR, HEADER, SHADERS, INCLUDES, "SU_RENDER_SHADERS_H", "su_shader_"),
     (os.path.join(ROOT, "src", "render", "outdoor"), os.path.join(ROOT, "src", "render", "su_outdoor_shaders.h"),

@@ -187,7 +187,7 @@ static void release_index(SuRenderer *r, uint32_t index) {
     case RES_MESH:
         t.a = s->u.mesh.vb;
         t.b = s->u.mesh.ib;
-        t.c = s->u.mesh.cb;
+        t.c = s->u.mesh.is_skinned ? s->u.mesh.skin_vb : s->u.mesh.cb; /* a mesh has at most one of them */
         free(s->u.mesh.subs);
         free(s->u.mesh.owned);
         break;
@@ -274,8 +274,17 @@ uint32_t su_render_release(SuRenderer *r, SuRenderHandle h) {
 
 /* ---------- meshes ---------- */
 
+/* The mesh of any kind: colors and skin are the optional extra vertex stream (at most one of them). */
 static uint32_t mesh_create_impl(SuRenderer *r, const SuRenderMeshDesc *d, const SuAssetVertexColor *colors,
-                                 SuRenderHandle *out) {
+                                 const SuAssetSkinVertex *skin, uint32_t joint_count, SuRenderHandle *out) {
+    const SuAssetVertex *vertices;
+    const uint32_t *indices;
+    const SuAssetSubmesh *submeshes;
+    const SuRenderHandle *materials;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t submesh_count;
+    int is_skinned = skin != NULL;
     uint32_t idx = 0;
     uint32_t i;
     Res *s;
@@ -283,21 +292,44 @@ static uint32_t mesh_create_impl(SuRenderer *r, const SuRenderMeshDesc *d, const
     VkDeviceSize vbytes;
     VkDeviceSize ibytes;
     VkDeviceSize cbytes;
+    VkDeviceSize sbytes;
     if (r == NULL || d == NULL || out == NULL || d->vertices == NULL || d->indices == NULL || d->submeshes == NULL ||
         d->vertex_count == 0u || d->index_count < 3u || d->index_count % 3u != 0u || d->submesh_count == 0u ||
-        (d->flags & ~SU_RENDER_UPLOAD_COPY) != 0u || !(d->radius >= 0.0f)) {
+        (d->flags & ~SU_RENDER_UPLOAD_COPY) != 0u || !(d->radius >= 0.0f) || (colors != NULL && skin != NULL)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    vertices = d->vertices;
+    indices = d->indices;
+    submeshes = d->submeshes;
+    materials = d->materials;
+    vertex_count = d->vertex_count;
+    index_count = d->index_count;
+    submesh_count = d->submesh_count;
+    if (is_skinned && (joint_count == 0u || joint_count > SU_ASSET_MAX_JOINTS)) {
         return SU_E_INVALID_ARGUMENT;
     }
     *out = 0;
-    for (i = 0; i < d->index_count; i++) {
-        if (d->indices[i] >= d->vertex_count) {
+    for (i = 0; i < index_count; i++) {
+        if (indices[i] >= vertex_count) {
             return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "mesh index %u out of range", (unsigned)i);
         }
     }
-    for (i = 0; i < d->submesh_count; i++) {
-        const SuAssetSubmesh *sm = &d->submeshes[i];
-        if (sm->index_count == 0u || sm->first_index > d->index_count || sm->index_count > d->index_count - sm->first_index ||
-            (d->materials != NULL && d->materials[i] != 0u && su_rvk_get(r, d->materials[i], RES_MATERIAL, NULL) == NULL)) {
+    if (is_skinned) {
+        for (i = 0; i < vertex_count; i++) {
+            uint32_t k;
+            for (k = 0; k < 4u; k++) {
+                float w = skin[i].weights[k];
+                if (skin[i].joints[k] >= joint_count || !(w >= 0.0f && isfinite(w))) {
+                    return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "skinned vertex %u joint/weight invalid",
+                                       (unsigned)i);
+                }
+            }
+        }
+    }
+    for (i = 0; i < submesh_count; i++) {
+        const SuAssetSubmesh *sm = &submeshes[i];
+        if (sm->index_count == 0u || sm->first_index > index_count || sm->index_count > index_count - sm->first_index ||
+            (materials != NULL && materials[i] != 0u && su_rvk_get(r, materials[i], RES_MATERIAL, NULL) == NULL)) {
             return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "submesh %u: range or material handle invalid", (unsigned)i);
         }
     }
@@ -306,46 +338,54 @@ static uint32_t mesh_create_impl(SuRenderer *r, const SuRenderMeshDesc *d, const
     }
     s = &r->res[idx];
     m = &s->u.mesh;
-    vbytes = (VkDeviceSize)d->vertex_count * sizeof(SuAssetVertex);
-    ibytes = (VkDeviceSize)d->index_count * 4u;
-    cbytes = colors != NULL ? (VkDeviceSize)d->vertex_count * sizeof(SuAssetVertexColor) : 0u;
-    m->subs = malloc((size_t)d->submesh_count * sizeof *m->subs);
+    vbytes = (VkDeviceSize)vertex_count * sizeof(SuAssetVertex);
+    ibytes = (VkDeviceSize)index_count * 4u;
+    cbytes = colors != NULL ? (VkDeviceSize)vertex_count * sizeof(SuAssetVertexColor) : 0u;
+    sbytes = is_skinned ? (VkDeviceSize)vertex_count * sizeof(SuAssetSkinVertex) : 0u;
+    m->subs = malloc((size_t)submesh_count * sizeof *m->subs);
     if (m->subs == NULL) {
         free_slot(r, idx);
         return SU_E_RESOURCE_LIMIT;
     }
-    for (i = 0; i < d->submesh_count; i++) {
-        m->subs[i].first_index = d->submeshes[i].first_index;
-        m->subs[i].index_count = d->submeshes[i].index_count;
-        m->subs[i].material = d->materials != NULL ? d->materials[i] : 0u;
-        memcpy(m->subs[i].center, d->submeshes[i].center, sizeof m->subs[i].center);
-        m->subs[i].radius = d->submeshes[i].radius;
+    for (i = 0; i < submesh_count; i++) {
+        m->subs[i].first_index = submeshes[i].first_index;
+        m->subs[i].index_count = submeshes[i].index_count;
+        m->subs[i].material = materials != NULL ? materials[i] : 0u;
+        memcpy(m->subs[i].center, submeshes[i].center, sizeof m->subs[i].center);
+        m->subs[i].radius = submeshes[i].radius;
     }
-    m->sub_count = d->submesh_count;
-    m->vertex_count = d->vertex_count;
-    m->index_count = d->index_count;
+    m->sub_count = submesh_count;
+    m->vertex_count = vertex_count;
+    m->index_count = index_count;
     m->has_color = colors != NULL ? 1 : 0;
+    m->is_skinned = is_skinned ? 1u : 0u;
+    m->joint_count = is_skinned ? joint_count : 0u;
     memcpy(m->center, d->center, sizeof m->center);
     m->radius = d->radius;
     if ((d->flags & SU_RENDER_UPLOAD_COPY) != 0u) {
-        m->owned = malloc((size_t)(vbytes + ibytes + cbytes));
+        m->owned = malloc((size_t)(vbytes + ibytes + cbytes + sbytes));
         if (m->owned == NULL) {
             free(m->subs);
             free_slot(r, idx);
             return SU_E_RESOURCE_LIMIT;
         }
-        memcpy(m->owned, d->vertices, (size_t)vbytes);
-        memcpy(m->owned + vbytes, d->indices, (size_t)ibytes);
+        memcpy(m->owned, vertices, (size_t)vbytes);
+        memcpy(m->owned + vbytes, indices, (size_t)ibytes);
         m->src_v = m->owned;
         m->src_i = m->owned + vbytes;
         if (colors != NULL) {
             memcpy(m->owned + vbytes + ibytes, colors, (size_t)cbytes);
             m->src_c = m->owned + vbytes + ibytes;
         }
+        if (is_skinned) {
+            memcpy(m->owned + vbytes + ibytes, skin, (size_t)sbytes);
+            m->src_skin = m->owned + vbytes + ibytes;
+        }
     } else {
-        m->src_v = (const uint8_t *)d->vertices;
-        m->src_i = (const uint8_t *)d->indices;
+        m->src_v = (const uint8_t *)vertices;
+        m->src_i = (const uint8_t *)indices;
         m->src_c = (const uint8_t *)colors;
+        m->src_skin = (const uint8_t *)skin;
     }
     if (!su_rvk_make_buffer(r, vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->vb) ||
@@ -353,18 +393,21 @@ static uint32_t mesh_create_impl(SuRenderer *r, const SuRenderMeshDesc *d, const
                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->ib) ||
         (colors != NULL &&
          !su_rvk_make_buffer(r, cbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->cb))) {
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->cb)) ||
+        (is_skinned &&
+         !su_rvk_make_buffer(r, sbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->skin_vb))) {
         Retired t;
         memset(&t, 0, sizeof t);
         t.a = m->vb;
         t.b = m->ib;
-        t.c = m->cb;
+        t.c = is_skinned ? m->skin_vb : m->cb;
         destroy_retired(r, &t);
         free(m->subs);
         free(m->owned);
         free_slot(r, idx);
         return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "device memory for a mesh of %llu bytes",
-                           (unsigned long long)(vbytes + ibytes + cbytes));
+                           (unsigned long long)(vbytes + ibytes + cbytes + sbytes));
     }
     enqueue(r, idx);
     r->stats.resources++;
@@ -373,7 +416,7 @@ static uint32_t mesh_create_impl(SuRenderer *r, const SuRenderMeshDesc *d, const
 }
 
 uint32_t su_render_mesh_create(SuRenderer *r, const SuRenderMeshDesc *d, SuRenderHandle *out) {
-    return mesh_create_impl(r, d, NULL, out);
+    return mesh_create_impl(r, d, NULL, NULL, 0u, out);
 }
 
 uint32_t su_render_colored_mesh_create(SuRenderer *r, const SuRenderColoredMeshDesc *d, SuRenderHandle *out) {
@@ -391,7 +434,25 @@ uint32_t su_render_colored_mesh_create(SuRenderer *r, const SuRenderColoredMeshD
     memcpy(md.center, d->center, sizeof md.center);
     md.radius = d->radius;
     md.flags = d->flags;
-    return mesh_create_impl(r, &md, d->colors, out);
+    return mesh_create_impl(r, &md, d->colors, NULL, 0u, out);
+}
+
+uint32_t su_render_skinned_mesh_create(SuRenderer *r, const SuRenderSkinnedMeshDesc *d, SuRenderHandle *out) {
+    SuRenderMeshDesc md;
+    if (d == NULL || d->skin == NULL) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    md.vertices = d->vertices;
+    md.vertex_count = d->vertex_count;
+    md.indices = d->indices;
+    md.index_count = d->index_count;
+    md.submeshes = d->submeshes;
+    md.submesh_count = d->submesh_count;
+    md.materials = d->materials;
+    memcpy(md.center, d->center, sizeof md.center);
+    md.radius = d->radius;
+    md.flags = d->flags;
+    return mesh_create_impl(r, &md, NULL, d->skin, d->joint_count, out);
 }
 
 /* ---------- textures ---------- */
@@ -662,8 +723,10 @@ static void tex_barrier(SuRenderer *r, VkCommandBuffer cmd, TexRes *t, int to_sh
 static int upload_mesh(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, MeshRes *m, VkDeviceSize *used) {
     VkDeviceSize vbytes = (VkDeviceSize)m->vertex_count * sizeof(SuAssetVertex);
     VkDeviceSize ibytes = (VkDeviceSize)m->index_count * 4u;
-    VkDeviceSize cbytes = m->has_color ? (VkDeviceSize)m->vertex_count * sizeof(SuAssetVertexColor) : 0u;
-    VkDeviceSize total = vbytes + ibytes + cbytes;
+    /* The optional last stream: colours, or skin (at most one of them). */
+    VkDeviceSize xbytes = m->has_color ? (VkDeviceSize)m->vertex_count * sizeof(SuAssetVertexColor) :
+                          m->is_skinned ? (VkDeviceSize)m->vertex_count * sizeof(SuAssetSkinVertex) : 0u;
+    VkDeviceSize total = vbytes + ibytes + xbytes;
     while (m->done < total && *used < fr->staging.size) {
         VkDeviceSize room = fr->staging.size - *used;
         const uint8_t *src;
@@ -685,10 +748,10 @@ static int upload_mesh(SuRenderer *r, Frame *fr, VkCommandBuffer cmd, MeshRes *m
             dst_buf = m->ib.buf;
         } else {
             VkDeviceSize off = m->done - vbytes - ibytes;
-            left = cbytes - off;
-            src = m->src_c + off;
+            left = xbytes - off;
+            src = (m->is_skinned ? m->src_skin : m->src_c) + off;
             dst_off = off;
-            dst_buf = m->cb.buf;
+            dst_buf = m->is_skinned ? m->skin_vb.buf : m->cb.buf;
         }
         n = left < room ? left : room;
         n &= ~(VkDeviceSize)3u;
@@ -790,7 +853,7 @@ void su_rvk_record_uploads(SuRenderer *r, Frame *fr, VkCommandBuffer cmd) {
         if (s->type == RES_MESH) {
             free(s->u.mesh.owned);
             s->u.mesh.owned = NULL;
-            s->u.mesh.src_v = s->u.mesh.src_i = s->u.mesh.src_c = NULL;
+            s->u.mesh.src_v = s->u.mesh.src_i = s->u.mesh.src_c = s->u.mesh.src_skin = NULL;
         } else {
             free(s->u.tex.owned);
             s->u.tex.owned = NULL;
@@ -2168,45 +2231,77 @@ uint32_t su_render_upload_pak(SuRenderer *r, const SuAssetPak *pak, uint64_t mod
                 }
                 out->materials++;
             } else if (pass == SU_ASSET_MESH) {
+                SuAssetSkinMeshView smv;
                 SuAssetMeshView mv;
                 const SuAssetVertexColor *colors = NULL;
+                const SuAssetMeshHeader *hdr;
+                const SuAssetSubmesh *subs;
+                const SuAssetVertex *verts;
+                const uint32_t *inds;
                 SuRenderHandle *mats;
                 uint32_t k;
-                (void)su_asset_pak_mesh(pak, e.id, &mv);
-                mats = malloc((size_t)mv.header->submesh_count * sizeof *mats);
+                int skinned = su_asset_pak_mesh_skin(pak, e.id, &smv) == SU_OK;
+                if (skinned) {
+                    hdr = smv.header;
+                    subs = smv.submeshes;
+                    verts = smv.vertices;
+                    inds = smv.indices;
+                } else {
+                    (void)su_asset_pak_mesh(pak, e.id, &mv);
+                    hdr = mv.header;
+                    subs = mv.submeshes;
+                    verts = mv.vertices;
+                    inds = mv.indices;
+                }
+                mats = malloc((size_t)hdr->submesh_count * sizeof *mats);
                 if (mats == NULL) {
                     st = SU_E_RESOURCE_LIMIT;
                     break;
                 }
-                for (k = 0; k < mv.header->submesh_count; k++) {
-                    mats[k] = mv.submeshes[k].material != 0u ? pak_lookup(out, ids, mv.submeshes[k].material) : 0u;
+                for (k = 0; k < hdr->submesh_count; k++) {
+                    mats[k] = subs[k].material != 0u ? pak_lookup(out, ids, subs[k].material) : 0u;
                 }
-                if (su_asset_pak_mesh_colors(pak, e.id, &colors) == SU_OK) {
+                if (skinned) {
+                    SuRenderSkinnedMeshDesc sd;
+                    memset(&sd, 0, sizeof sd);
+                    sd.vertices = verts;
+                    sd.vertex_count = hdr->vertex_count;
+                    sd.indices = inds;
+                    sd.index_count = hdr->index_count;
+                    sd.submeshes = subs;
+                    sd.submesh_count = hdr->submesh_count;
+                    sd.materials = mats;
+                    sd.skin = smv.skin;
+                    sd.joint_count = hdr->joint_count;
+                    memcpy(sd.center, hdr->center, sizeof sd.center);
+                    sd.radius = hdr->radius;
+                    st = su_render_skinned_mesh_create(r, &sd, &h);
+                } else if (su_asset_pak_mesh_colors(pak, e.id, &colors) == SU_OK) {
                     SuRenderColoredMeshDesc cd;
                     memset(&cd, 0, sizeof cd);
-                    cd.vertices = mv.vertices;
+                    cd.vertices = verts;
                     cd.colors = colors;
-                    cd.vertex_count = mv.header->vertex_count;
-                    cd.indices = mv.indices;
-                    cd.index_count = mv.header->index_count;
-                    cd.submeshes = mv.submeshes;
-                    cd.submesh_count = mv.header->submesh_count;
+                    cd.vertex_count = hdr->vertex_count;
+                    cd.indices = inds;
+                    cd.index_count = hdr->index_count;
+                    cd.submeshes = subs;
+                    cd.submesh_count = hdr->submesh_count;
                     cd.materials = mats;
-                    memcpy(cd.center, mv.header->center, sizeof cd.center);
-                    cd.radius = mv.header->radius;
+                    memcpy(cd.center, hdr->center, sizeof cd.center);
+                    cd.radius = hdr->radius;
                     st = su_render_colored_mesh_create(r, &cd, &h);
                 } else {
                     SuRenderMeshDesc d;
                     memset(&d, 0, sizeof d);
-                    d.vertices = mv.vertices;
-                    d.vertex_count = mv.header->vertex_count;
-                    d.indices = mv.indices;
-                    d.index_count = mv.header->index_count;
-                    d.submeshes = mv.submeshes;
-                    d.submesh_count = mv.header->submesh_count;
+                    d.vertices = verts;
+                    d.vertex_count = hdr->vertex_count;
+                    d.indices = inds;
+                    d.index_count = hdr->index_count;
+                    d.submeshes = subs;
+                    d.submesh_count = hdr->submesh_count;
                     d.materials = mats;
-                    memcpy(d.center, mv.header->center, sizeof d.center);
-                    d.radius = mv.header->radius;
+                    memcpy(d.center, hdr->center, sizeof d.center);
+                    d.radius = hdr->radius;
                     st = su_render_mesh_create(r, &d, &h);
                 }
                 free(mats);

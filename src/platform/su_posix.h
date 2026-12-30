@@ -23,8 +23,10 @@
 #  include <sys/stat.h>
 #  include <sys/types.h>
 
+#  if !defined(__MINGW32__) /* the MinGW-w64 headers already define both */
 typedef ptrdiff_t ssize_t;
 typedef int pid_t;
+#  endif
 
 #  ifndef O_CLOEXEC
 #    define O_CLOEXEC _O_NOINHERIT

@@ -497,7 +497,6 @@ static void test_native_limit(void) {
 
 static const SuHostOperatorField k_opd_fields[2] = {{1u, SU_TYPE_U32, SU_ACCESS_READ, 0, "v00"},
                                                      {F_OPD, SU_TYPE_U32, SU_ACCESS_WRITE, 0, "opd"}};
-static unsigned g_opd_parses;
 
 static uint32_t opd_parse(const uint8_t *data, size_t len, void **parsed, char *why, size_t why_cap, void *user) {
     uint32_t *v;
@@ -512,7 +511,6 @@ static uint32_t opd_parse(const uint8_t *data, size_t len, void **parsed, char *
     }
     *v = (uint32_t)data[0] | (uint32_t)data[1] << 8 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
     *parsed = v;
-    g_opd_parses++;
     return SU_OK;
 }
 
