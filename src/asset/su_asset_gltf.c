@@ -34,6 +34,10 @@ typedef struct Cook {
     /* per image x role (0 srgb, 1 linear, 2 normal): 0 not yet, 1 written, 2 failed */
     uint8_t *tex_state;
     uint8_t *mat_done;
+    struct Rig *rig;           /* NULL: no mesh moves */
+    int still;                 /* the skeleton would be too large: moving meshes are cooked where they rest */
+    struct Moved *moved;       /* meshes already written for a skin or a moving node */
+    uint32_t moved_count, moved_cap;
     char *msg;
 } Cook;
 
@@ -83,6 +87,9 @@ static const char *mesh_name(const cgltf_data *d, size_t i) {
 static const char *mat_name(const cgltf_data *d, size_t i) {
     return d->materials[i].name;
 }
+static const char *anim_name(const cgltf_data *d, size_t i) {
+    return d->animations[i].name;
+}
 static const char *img_name(const cgltf_data *d, size_t i) {
     return d->images[i].name != NULL ? d->images[i].name : d->images[i].uri;
 }
@@ -100,10 +107,10 @@ static uint64_t res_id(const Cook *c, const char *kind, const char *name, size_t
     return su_asset_id(buf);
 }
 
-static uint64_t mesh_id(const Cook *c, size_t mi, int mirrored) {
+static uint64_t mesh_id(const Cook *c, size_t mi, const char *suffix) {
     const cgltf_data *d = c->data;
     const char *n = name_unique(d->meshes[mi].name, mi, mesh_name, d, d->meshes_count) ? d->meshes[mi].name : NULL;
-    return res_id(c, "mesh", n, mi, mirrored ? "#mirrored" : "");
+    return res_id(c, "mesh", n, mi, suffix);
 }
 
 static uint64_t mat_id(const Cook *c, size_t i) {
@@ -961,6 +968,363 @@ static uint64_t cook_material(Cook *c, const cgltf_material *gm, uint32_t *st) {
     return id;
 }
 
+/* ---------- skeleton ---------- */
+
+typedef struct Rig {
+    const cgltf_node *node[SU_ASSET_MAX_JOINTS];
+    SuAssetJoint joint[SU_ASSET_MAX_JOINTS];
+    double world[SU_ASSET_MAX_JOINTS][16]; /* where the joints rest, in model space */
+    uint32_t depth[SU_ASSET_MAX_JOINTS];
+    uint8_t figure[SU_ASSET_MAX_JOINTS];   /* a skin's joint, or above one */
+    SuAssetBind bind[SU_ASSET_MAX_JOINTS];
+    uint32_t joint_count;
+    uint32_t bind_count;
+    uint32_t *of_node;                     /* per glTF node: its joint, or SU_ASSET_NO_JOINT */
+} Rig;
+
+static void rig_free(Rig *r) {
+    if (r != NULL) {
+        free(r->of_node);
+        free(r);
+    }
+}
+
+static void mul4(const double *a, const double *b, double *o) {
+    int i, k;
+    for (i = 0; i < 4; i++) {
+        for (k = 0; k < 4; k++) {
+            o[i * 4 + k] = a[k] * b[i * 4] + a[4 + k] * b[i * 4 + 1] + a[8 + k] * b[i * 4 + 2] + a[12 + k] * b[i * 4 + 3];
+        }
+    }
+}
+
+static void identity4(double *m) {
+    int i;
+    for (i = 0; i < 16; i++) {
+        m[i] = i % 5 == 0 ? 1.0 : 0.0;
+    }
+}
+
+/* Cofactors of the upper 3x3, column by column (what normals are multiplied by), and its determinant. */
+static double cofactors(const double *m, double *o) {
+    int i;
+    for (i = 0; i < 3; i++) {
+        const double *a = m + ((i + 1) % 3) * 4;
+        const double *b = m + ((i + 2) % 3) * 4;
+        o[i * 3] = a[1] * b[2] - a[2] * b[1];
+        o[i * 3 + 1] = a[2] * b[0] - a[0] * b[2];
+        o[i * 3 + 2] = a[0] * b[1] - a[1] * b[0];
+    }
+    return m[0] * o[0] + m[1] * o[1] + m[2] * o[2];
+}
+
+/* 0 when the matrix flattens space. */
+static int invert_affine(const double *m, double *o) {
+    double c[9], big = 0.0;
+    const double det = cofactors(m, c);
+    int i, k;
+    for (i = 0; i < 12; i++) {
+        big = i % 4 != 3 && fabs(m[i]) > big ? fabs(m[i]) : big;
+    }
+    if (!(fabs(det) > 1e-9 * big * big * big)) {
+        return 0;
+    }
+    identity4(o);
+    for (i = 0; i < 3; i++) {
+        for (k = 0; k < 3; k++) {
+            o[i * 4 + k] = c[k * 3 + i] / det;
+        }
+    }
+    for (k = 0; k < 3; k++) {
+        o[12 + k] = -(o[k] * m[12] + o[4 + k] * m[13] + o[8 + k] * m[14]);
+    }
+    return 1;
+}
+
+static void unit4(float *q) {
+    const double l = sqrt((double)q[0] * q[0] + (double)q[1] * q[1] + (double)q[2] * q[2] + (double)q[3] * q[3]);
+    int i;
+    for (i = 0; i < 4; i++) {
+        q[i] = l > 1e-12 ? (float)(q[i] / l) : i == 3 ? 1.0f : 0.0f;
+    }
+}
+
+static void pose_matrix(const SuAssetJointPose *p, double *m) {
+    const double x = p->rotation[0], y = p->rotation[1], z = p->rotation[2], w = p->rotation[3];
+    const double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+                         2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                         2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)};
+    int i, k;
+    identity4(m);
+    for (i = 0; i < 3; i++) {
+        for (k = 0; k < 3; k++) {
+            m[i * 4 + k] = r[i * 3 + k] * p->scale[i];
+        }
+        m[12 + i] = p->translation[i];
+    }
+}
+
+/* The node's own transform as a joint pose. A matrix is taken apart; what a pose cannot express (shear) is lost. */
+static void node_pose(Cook *c, const cgltf_node *n, SuAssetJointPose *p) {
+    memcpy(p->translation, n->translation, sizeof p->translation);
+    memcpy(p->rotation, n->rotation, sizeof p->rotation);
+    memcpy(p->scale, n->scale, sizeof p->scale);
+    if (n->has_matrix) {
+        double m[16], cof[9], back[16], r[3][3], off = 0.0, big = 0.0, t;
+        int i, k;
+        for (i = 0; i < 16; i++) {
+            m[i] = n->matrix[i];
+        }
+        t = cofactors(m, cof) < 0.0 ? -1.0 : 1.0;
+        for (i = 0; i < 3; i++) {
+            const double l = sqrt(m[i * 4] * m[i * 4] + m[i * 4 + 1] * m[i * 4 + 1] + m[i * 4 + 2] * m[i * 4 + 2]);
+            p->translation[i] = n->matrix[12 + i];
+            p->scale[i] = (float)(i == 0 ? l * t : l);
+            for (k = 0; k < 3; k++) {
+                r[i][k] = l > 0.0 ? m[i * 4 + k] / (i == 0 ? l * t : l) : i == k ? 1.0 : 0.0;
+            }
+        }
+        /* the largest component first, so that no small number is divided by */
+        t = r[0][0] + r[1][1] + r[2][2];
+        if (t > 0.0) {
+            p->rotation[0] = (float)(r[1][2] - r[2][1]);
+            p->rotation[1] = (float)(r[2][0] - r[0][2]);
+            p->rotation[2] = (float)(r[0][1] - r[1][0]);
+            p->rotation[3] = (float)(1.0 + t);
+        } else {
+            const int a = r[0][0] >= r[1][1] && r[0][0] >= r[2][2] ? 0 : r[1][1] >= r[2][2] ? 1 : 2;
+            const int b = (a + 1) % 3, d = (a + 2) % 3;
+            p->rotation[a] = (float)(1.0 + r[a][a] - r[b][b] - r[d][d]);
+            p->rotation[b] = (float)(r[a][b] + r[b][a]);
+            p->rotation[d] = (float)(r[a][d] + r[d][a]);
+            p->rotation[3] = (float)(r[b][d] - r[d][b]);
+        }
+        unit4(p->rotation);
+        pose_matrix(p, back);
+        for (i = 0; i < 12; i++) {
+            off = fabs(back[i] - m[i]) > off ? fabs(back[i] - m[i]) : off;
+            big = fabs(m[i]) > big ? fabs(m[i]) : big;
+        }
+        if (off > 1e-3 * big) {
+            warn(c, "node %u: its matrix is sheared, which a joint cannot be; approximated",
+                 (unsigned)cgltf_node_index(c->data, n));
+        }
+    }
+    unit4(p->rotation);
+}
+
+static int is_skinned(const cgltf_node *n) {
+    size_t i, k;
+    if (n->skin == NULL || n->skin->joints_count == 0u) {
+        return 0;
+    }
+    for (i = 0; i < n->mesh->primitives_count; i++) {
+        for (k = 0; k < n->mesh->primitives[i].attributes_count; k++) {
+            if (n->mesh->primitives[i].attributes[k].type == cgltf_attribute_type_joints) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Per node: 1 when an animation or a skin's joint moves it or something above it. NULL: out of memory. */
+static uint8_t *moving_nodes(const cgltf_data *d) {
+    uint8_t *own = calloc(d->nodes_count + 1u, 1), *all = calloc(d->nodes_count + 1u, 1);
+    size_t i, k;
+    if (own == NULL || all == NULL) {
+        free(own);
+        free(all);
+        return NULL;
+    }
+    for (i = 0; i < d->animations_count; i++) {
+        for (k = 0; k < d->animations[i].channels_count; k++) {
+            const cgltf_animation_channel *ch = &d->animations[i].channels[k];
+            if (ch->target_node != NULL && ch->target_path != cgltf_animation_path_type_weights) {
+                own[cgltf_node_index(d, ch->target_node)] = 1u;
+            }
+        }
+    }
+    for (i = 0; i < d->skins_count; i++) {
+        for (k = 0; k < d->skins[i].joints_count; k++) {
+            own[cgltf_node_index(d, d->skins[i].joints[k])] = 1u;
+        }
+    }
+    for (i = 0; i < d->nodes_count; i++) {
+        const cgltf_node *n = &d->nodes[i];
+        for (k = 0; n != NULL && !all[i] && k <= d->nodes_count; k++, n = n->parent) {
+            all[i] = own[cgltf_node_index(d, n)];
+        }
+    }
+    free(own);
+    return all;
+}
+
+/* need, per node: 1 = must be a joint, 3 = and belongs to a figure. */
+static void need_joint(const cgltf_data *d, const cgltf_node *n, uint8_t why, uint8_t *need) {
+    for (; n != NULL && (need[cgltf_node_index(d, n)] & why) != why; n = n->parent) {
+        need[cgltf_node_index(d, n)] |= why;
+    }
+}
+
+static void place_joints(Cook *c, Rig *r, const cgltf_node *n, uint32_t parent, const uint8_t *need) {
+    const size_t at = cgltf_node_index(c->data, n);
+    const uint32_t j = r->joint_count;
+    double local[16];
+    size_t i;
+    if (!need[at]) {
+        return;
+    }
+    r->joint_count++;
+    r->of_node[at] = j;
+    r->node[j] = n;
+    r->figure[j] = need[at] == 3u;
+    r->joint[j].parent = parent;
+    r->joint[j].name_hash = n->name != NULL && n->name[0] != '\0' ? (uint32_t)su_asset_id(n->name) : 0u;
+    node_pose(c, n, &r->joint[j].rest);
+    pose_matrix(&r->joint[j].rest, local);
+    if (parent == SU_ASSET_NO_JOINT) {
+        memcpy(r->world[j], local, sizeof local);
+    } else {
+        r->depth[j] = r->depth[parent] + 1u;
+        mul4(r->world[parent], local, r->world[j]);
+    }
+    for (i = 0; i < n->children_count; i++) {
+        place_joints(c, r, n->children[i], j, need);
+    }
+}
+
+/* The bind for a joint and an inverse bind matrix, shared by equal ones. SU_ASSET_MAX_JOINTS when there is no room. */
+static uint32_t add_bind(Rig *r, uint32_t joint, const double *inverse) {
+    uint32_t i, k;
+    for (i = 0; i < r->bind_count; i++) {
+        const float *b = r->bind[i].inverse;
+        for (k = 0; k < 16u && fabs(b[k] - inverse[k]) <= 1e-5 * (1.0 + fabs(inverse[k])); k++) {
+        }
+        if (k == 16u && r->bind[i].joint == joint) {
+            return i;
+        }
+    }
+    if (i < SU_ASSET_MAX_JOINTS) {
+        r->bind[i].joint = joint;
+        for (k = 0; k < 16u; k++) {
+            r->bind[i].inverse[k] = (float)inverse[k];
+        }
+        r->bind_count++;
+    }
+    return i;
+}
+
+/* map: per joint of the skin its bind. place: from the mesh's vertices to model space in the bind pose, by the skin's
+ * topmost joint; the binds undo it, so any other choice would move the mesh just the same. Returns 0 when binds run out. */
+static int skin_binds(Rig *r, const cgltf_data *d, const cgltf_skin *skin, uint16_t map[SU_ASSET_MAX_JOINTS], double place[16]) {
+    uint32_t best = SU_ASSET_NO_JOINT, pass, bind;
+    double undo[16];
+    size_t k;
+    int i;
+    identity4(place);
+    identity4(undo);
+    for (pass = 0; pass < 2u; pass++) {
+        for (k = 0; k < skin->joints_count; k++) {
+            const uint32_t j = r->of_node[cgltf_node_index(d, skin->joints[k])];
+            double inverse[16], m[16];
+            float f[16];
+            identity4(inverse);
+            if (skin->inverse_bind_matrices != NULL && cgltf_accessor_read_float(skin->inverse_bind_matrices, k, f, 16)) {
+                for (i = 0; i < 16; i++) {
+                    inverse[i] = f[i];
+                }
+            }
+            if (pass == 0u && j < best) {
+                best = j;
+                mul4(r->world[j], inverse, place);
+            } else if (pass == 1u) {
+                mul4(inverse, undo, m);
+                bind = add_bind(r, j, m);
+                if (bind == SU_ASSET_MAX_JOINTS) {
+                    return 0;
+                }
+                map[k] = (uint16_t)bind;
+            }
+        }
+        if (pass == 0u && !invert_affine(place, undo)) {
+            identity4(place);
+            identity4(undo);
+        }
+    }
+    return 1;
+}
+
+/* The same for a mesh that moves with one node. */
+static uint32_t node_bind(Rig *r, const cgltf_data *d, const cgltf_node *n, double place[16]) {
+    const uint32_t j = r->of_node[cgltf_node_index(d, n)];
+    double undo[16];
+    memcpy(place, r->world[j], sizeof r->world[j]);
+    if (!invert_affine(place, undo)) {
+        identity4(place);
+        identity4(undo);
+    }
+    return add_bind(r, j, undo);
+}
+
+/* Makes c->rig from the nodes that moving meshes need. Without room for all joints and binds, c->still is set. */
+static uint32_t build_rig(Cook *c, const cgltf_node *const *moving, uint32_t count) {
+    const cgltf_data *d = c->data;
+    uint8_t *need = calloc(d->nodes_count + 1u, 1);
+    Rig *r = calloc(1, sizeof *r);
+    uint16_t map[SU_ASSET_MAX_JOINTS];
+    double place[16];
+    uint32_t total = 0, i;
+    size_t k;
+    if (r != NULL) {
+        r->of_node = malloc((d->nodes_count + 1u) * sizeof *r->of_node);
+    }
+    if (need == NULL || r == NULL || r->of_node == NULL) {
+        free(need);
+        rig_free(r);
+        return SU_E_RESOURCE_LIMIT;
+    }
+    memset(r->of_node, 0xFF, (d->nodes_count + 1u) * sizeof *r->of_node);
+    for (i = 0; i < count; i++) {
+        if (is_skinned(moving[i])) {
+            for (k = 0; k < moving[i]->skin->joints_count; k++) {
+                need_joint(d, moving[i]->skin->joints[k], 3u, need);
+            }
+            c->still |= moving[i]->skin->joints_count > SU_ASSET_MAX_JOINTS;
+        } else {
+            need_joint(d, moving[i], 1u, need);
+        }
+    }
+    for (k = 0; k < d->nodes_count; k++) {
+        total += need[k] != 0u;
+    }
+    c->still |= total > SU_ASSET_MAX_JOINTS;
+    for (k = 0; k < d->nodes_count && !c->still; k++) {
+        if (d->nodes[k].parent == NULL) {
+            place_joints(c, r, &d->nodes[k], SU_ASSET_NO_JOINT, need);
+        }
+    }
+    free(need);
+    if (!c->still && r->joint_count != total) {
+        msgf(c->msg, "the node hierarchy has a cycle");
+        rig_free(r);
+        return SU_E_PARSE;
+    }
+    for (i = 0; i < count && !c->still; i++) {
+        c->still = is_skinned(moving[i]) ? !skin_binds(r, d, moving[i]->skin, map, place)
+                                         : node_bind(r, d, moving[i], place) == SU_ASSET_MAX_JOINTS;
+    }
+    if (c->still) {
+        warn(c, "the skeleton needs %u joints or more binds than the %u possible; cooked unskinned, without animations",
+             (unsigned)total, SU_ASSET_MAX_JOINTS);
+        rig_free(r);
+        return SU_OK;
+    }
+    c->rig = r;
+    c->rep->joints = r->joint_count;
+    return SU_OK;
+}
+
 /* ---------- meshes ---------- */
 
 typedef struct Build {
@@ -1393,29 +1757,110 @@ static uint32_t add_primitive(Cook *c, Build *b, const cgltf_primitive *p, size_
     return *st_mat;
 }
 
-/* Writes mesh mi (or its winding-flipped variant); *id_out = 0 when it has no triangles. */
-static uint32_t cook_mesh(Cook *c, size_t mi, const cgltf_skin *skin, int mirrored, uint64_t *id_out) {
+/* Makes a mesh follow the joints: its vertices go to where the bind pose puts them in model space, and its skin stream
+ * names binds of the skeleton. */
+static uint32_t attach(Cook *c, Build *b, const cgltf_node *node) {
+    uint16_t map[SU_ASSET_MAX_JOINTS] = {0};
+    double m[16], cof[9];
+    double sign;
+    uint32_t i;
+    int k;
+    if (!grow((void **)&b->skin, &b->cs_skin, b->nv, sizeof *b->skin)) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    if (is_skinned(node)) {
+        if (b->skin_overflow || b->max_joint >= node->skin->joints_count) {
+            msgf(c->msg, "mesh %u: a vertex names a joint its skin does not have",
+                 (unsigned)cgltf_mesh_index(c->data, node->mesh));
+            return SU_E_PARSE;
+        }
+        (void)skin_binds(c->rig, c->data, node->skin, map, m);
+    } else {
+        b->has_skin = 0;
+        map[0] = (uint16_t)node_bind(c->rig, c->data, node, m);
+    }
+    if (!b->has_skin) {
+        init_default_skin(b->skin, b->nv);
+        b->has_skin = 1;
+    }
+    sign = cofactors(m, cof) < 0.0 ? -1.0 : 1.0;
+    for (i = 0; i < b->nv; i++) {
+        SuAssetVertex *v = &b->v[i];
+        const SuAssetVertex s = *v;
+        for (k = 0; k < 3; k++) {
+            v->pos[k] = (float)(m[k] * s.pos[0] + m[4 + k] * s.pos[1] + m[8 + k] * s.pos[2] + m[12 + k]);
+            v->normal[k] = (float)(sign * (cof[k] * s.normal[0] + cof[3 + k] * s.normal[1] + cof[6 + k] * s.normal[2]));
+            v->tangent[k] = (float)(m[k] * s.tangent[0] + m[4 + k] * s.tangent[1] + m[8 + k] * s.tangent[2]);
+        }
+        norm3(v->normal);
+        norm3(v->tangent);
+        v->tangent[3] = (float)(sign * s.tangent[3]);
+        for (k = 0; k < 4; k++) {
+            b->skin[i].joints[k] = b->skin[i].weights[k] > 0.0f ? map[b->skin[i].joints[k]] : 0u;
+        }
+    }
+    for (i = 0; i < b->ni && sign < 0.0; i += 3u) {
+        const uint32_t t = b->idx[i + 1u];
+        b->idx[i + 1u] = b->idx[i + 2u];
+        b->idx[i + 2u] = t;
+    }
+    return SU_OK;
+}
+
+typedef struct Moved {
+    const cgltf_mesh *mesh;
+    const void *by;            /* the skin, or the node of a mesh without one */
+    uint64_t id;               /* 0: no triangles */
+} Moved;
+
+/* Writes the node's mesh: as it is, with its winding flipped (mirrored), or attached to the skeleton (moving). *id_out = 0
+ * when it has no triangles. A mesh placed in several of these ways is written once for each; the first moving one takes the
+ * mesh's plain name if no still one has. */
+static uint32_t cook_mesh(Cook *c, const cgltf_node *node, int moving, int mirrored, uint64_t *id_out) {
+    const cgltf_mesh *m = node->mesh;
+    const size_t mi = cgltf_mesh_index(c->data, m);
+    const void *by = is_skinned(node) ? (const void *)node->skin : (const void *)node;
     uint8_t *state = mirrored ? c->mirror_state : c->mesh_state;
-    const cgltf_mesh *m = &c->data->meshes[mi];
+    char suffix[32] = "";
+    uint64_t id;
     Build b;
     uint32_t st = SU_OK;
+    uint32_t taken = 0;
     size_t pi;
+    uint32_t i;
     *id_out = 0;
-    if (state[mi] == 1u) {
-        *id_out = mesh_id(c, mi, mirrored);
+    for (i = 0; i < c->moved_count; i++) {
+        if (c->moved[i].mesh == m) {
+            if (moving && c->moved[i].by == by) {
+                *id_out = c->moved[i].id;
+                return SU_OK;
+            }
+            taken = 1;
+        }
+    }
+    if (mirrored) {
+        snprintf(suffix, sizeof suffix, "#mirrored");
+    } else if (moving && (taken || state[mi] == 1u)) {
+        snprintf(suffix, sizeof suffix, "#%u", (unsigned)cgltf_node_index(c->data, node));
+    } else if (!moving && taken) {
+        snprintf(suffix, sizeof suffix, "#still");
+    }
+    id = mesh_id(c, mi, suffix);
+    if (!moving && state[mi] != 0u) {
+        *id_out = state[mi] == 1u ? id : 0u;
         return SU_OK;
     }
-    if (state[mi] == 2u) {
-        return SU_OK;
+    if (moving && !grow((void **)&c->moved, &c->moved_cap, c->moved_count + 1u, sizeof *c->moved)) {
+        return SU_E_RESOURCE_LIMIT;
     }
     memset(&b, 0, sizeof b);
     for (pi = 0; pi < m->primitives_count && st == SU_OK; pi++) {
         st = add_primitive(c, &b, &m->primitives[pi], mi, pi, &st);
     }
-    if (st == SU_OK && b.ns == 0u) {
-        state[mi] = 2u;
-    } else if (st == SU_OK) {
-        uint32_t i;
+    if (st == SU_OK && b.ns > 0u && moving) {
+        st = attach(c, &b, node);
+    }
+    if (st == SU_OK && b.ns > 0u) {
         if (mirrored) {
             for (i = 0; i < b.ni; i += 3u) {
                 uint32_t t = b.idx[i + 1u];
@@ -1426,45 +1871,319 @@ static uint32_t cook_mesh(Cook *c, size_t mi, const cgltf_skin *skin, int mirror
                 b.v[i].tangent[3] = -b.v[i].tangent[3];
             }
         }
-        *id_out = mesh_id(c, mi, mirrored);
-        if (b.has_skin) {
-            uint32_t jc = b.max_joint + 1u;
-            if (skin != NULL && skin->joints_count > jc) {
-                if (skin->joints_count <= SU_ASSET_MAX_JOINTS) {
-                    jc = (uint32_t)skin->joints_count;
-                } else {
-                    b.skin_overflow = 1;
-                }
-            }
-            if (b.skin_overflow) {
-                warn(c, "mesh %u: skin joints exceed %u; cooked unskinned", (unsigned)mi, SU_ASSET_MAX_JOINTS);
-                b.has_skin = 0;
-            } else {
-                if (b.has_color) {
-                    warn(c, "mesh %u: COLOR_0 ignored on a skinned mesh", (unsigned)mi);
-                }
-                st = su_asset_writer_add_skinned_mesh(c->w, *id_out, b.v, b.nv, b.idx, b.ni, b.sm, b.ns, b.skin, jc);
-            }
+        if (b.has_skin && !moving && b.skin_overflow) {
+            warn(c, "mesh %u: skin joints exceed %u; cooked unskinned", (unsigned)mi, SU_ASSET_MAX_JOINTS);
         }
-        if (!b.has_skin) {
-            st = b.has_color ? su_asset_writer_add_colored_mesh(c->w, *id_out, b.v, b.col, b.nv, b.idx, b.ni, b.sm, b.ns)
-                             : su_asset_writer_add_mesh(c->w, *id_out, b.v, b.nv, b.idx, b.ni, b.sm, b.ns);
+        if (b.has_skin && (c->still || b.skin_overflow)) {
+            b.has_skin = 0;
+        }
+        if (b.has_skin) {
+            if (b.has_color) {
+                warn(c, "mesh %u: COLOR_0 ignored on a skinned mesh", (unsigned)mi);
+            }
+            st = su_asset_writer_add_skinned_mesh(c->w, id, b.v, b.nv, b.idx, b.ni, b.sm, b.ns, b.skin,
+                                                  moving ? c->rig->bind_count : b.max_joint + 1u);
+        } else {
+            st = b.has_color ? su_asset_writer_add_colored_mesh(c->w, id, b.v, b.col, b.nv, b.idx, b.ni, b.sm, b.ns)
+                             : su_asset_writer_add_mesh(c->w, id, b.v, b.nv, b.idx, b.ni, b.sm, b.ns);
         }
         if (st != SU_OK) {
             msgf(c->msg, "mesh %u could not be written (status %u)", (unsigned)mi, (unsigned)st);
-            *id_out = 0;
         } else {
-            state[mi] = 1u;
+            *id_out = id;
             c->rep->meshes++;
             c->rep->submeshes += b.ns;
             c->rep->vertices += b.nv;
         }
+    }
+    if (st == SU_OK && moving) {
+        c->moved[c->moved_count].mesh = m;
+        c->moved[c->moved_count].by = by;
+        c->moved[c->moved_count++].id = *id_out;
+    } else if (st == SU_OK) {
+        state[mi] = *id_out != 0u ? 1u : 2u;
     }
     free(b.v);
     free(b.col);
     free(b.skin);
     free(b.idx);
     free(b.sm);
+    return st;
+}
+
+/* ---------- clips ---------- */
+
+typedef struct Track {
+    float *time;
+    float *value;              /* width floats per key; with cubic splines in-tangent, value, out-tangent */
+    size_t count;
+    size_t at;                 /* the key last found: frames are visited in order */
+    uint32_t joint;
+    uint32_t width;
+    cgltf_animation_path_type path;
+    cgltf_interpolation_type curve;
+} Track;
+
+/* 1 read, 0 to be left out, -1 malformed or out of memory. */
+static int read_track(const Cook *c, const cgltf_animation_channel *ch, Track *t) {
+    const cgltf_animation_sampler *s = ch->sampler;
+    size_t i, n;
+    memset(t, 0, sizeof *t);
+    if (ch->target_node == NULL || ch->target_path == cgltf_animation_path_type_weights ||
+        ch->target_path == cgltf_animation_path_type_invalid ||
+        c->rig->of_node[cgltf_node_index(c->data, ch->target_node)] == SU_ASSET_NO_JOINT) {
+        return 0;
+    }
+    t->joint = c->rig->of_node[cgltf_node_index(c->data, ch->target_node)];
+    t->path = ch->target_path;
+    t->curve = s->interpolation;
+    t->width = t->path == cgltf_animation_path_type_rotation ? 4u : 3u;
+    t->count = s->input->count;
+    n = t->count * t->width * (t->curve == cgltf_interpolation_type_cubic_spline ? 3u : 1u);
+    if (t->count == 0u || t->count > 0xFFFFFFu || s->input->type != cgltf_type_scalar ||
+        s->output->type != (t->width == 4u ? cgltf_type_vec4 : cgltf_type_vec3) || s->output->count * t->width != n) {
+        return -1;
+    }
+    t->time = malloc(t->count * sizeof(float));
+    t->value = malloc(n * sizeof(float));
+    if (t->time == NULL || t->value == NULL || cgltf_accessor_unpack_floats(s->input, t->time, t->count) != t->count ||
+        cgltf_accessor_unpack_floats(s->output, t->value, n) != n) {
+        return -1;
+    }
+    for (i = 0; i < t->count; i++) {
+        if (!isfinite(t->time[i]) || (i > 0u && !(t->time[i] > t->time[i - 1u]))) {
+            return -1;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (!isfinite(t->value[i])) {
+            return -1;
+        }
+    }
+    return 1;
+}
+
+static void track_value(Track *t, double time, float *out) {
+    const size_t step = (size_t)t->width * (t->curve == cgltf_interpolation_type_cubic_spline ? 3u : 1u);
+    const float *a, *b;
+    double u, span, near = 1.0;
+    uint32_t k;
+    /* a key a rounding error ahead counts as reached, or stepped keys would come a frame late */
+    while (t->at + 1u < t->count && t->time[t->at + 1u] <= time + 1e-5) {
+        t->at++;
+    }
+    a = t->value + t->at * step + (step > t->width ? t->width : 0u);
+    if (t->at + 1u == t->count || time <= t->time[t->at] || t->curve == cgltf_interpolation_type_step) {
+        memcpy(out, a, t->width * sizeof *out);
+        return;
+    }
+    b = a + step;
+    span = (double)t->time[t->at + 1u] - t->time[t->at];
+    u = (time - t->time[t->at]) / span;
+    if (t->curve == cgltf_interpolation_type_cubic_spline) {
+        for (k = 0; k < t->width; k++) {
+            const double leave = a[t->width + k] * span, reach = b[(int)k - (int)t->width] * span;
+            out[k] = (float)((2 * u * u * u - 3 * u * u + 1) * a[k] + (u * u * u - 2 * u * u + u) * leave +
+                             (3 * u * u - 2 * u * u * u) * b[k] + (u * u * u - u * u) * reach);
+        }
+        return;
+    }
+    if (t->width == 4u) { /* the shorter way round, at an even speed */
+        const double cosine = (double)a[0] * b[0] + (double)a[1] * b[1] + (double)a[2] * b[2] + (double)a[3] * b[3];
+        const double angle = acos(fabs(cosine) < 1.0 ? fabs(cosine) : 1.0);
+        double wa = 1.0 - u, wb = u;
+        near = cosine < 0.0 ? -1.0 : 1.0;
+        if (angle > 1e-3) {
+            wa = sin((1.0 - u) * angle) / sin(angle);
+            wb = sin(u * angle) / sin(angle);
+        }
+        for (k = 0; k < 4u; k++) {
+            out[k] = (float)(wa * a[k] + near * wb * b[k]);
+        }
+        return;
+    }
+    for (k = 0; k < 3u; k++) {
+        out[k] = (float)(a[k] + (b[k] - a[k]) * u);
+    }
+}
+
+#define MAX_CLIP_EVENTS 64u
+
+/* "name seconds, name seconds" from the animation's extras, sorted by time. */
+static uint32_t read_events(Cook *c, const cgltf_animation *a, const char *name, float duration,
+                            SuAssetClipEvent out[MAX_CLIP_EVENTS]) {
+    const char *p = a->extras.data != NULL ? j_get(a->extras.data, "events") : NULL;
+    uint32_t n = 0;
+    if (p == NULL) {
+        return 0;
+    }
+    p += *p == '"';
+    while (*p != '"' && *p != '\0') {
+        const char *end = p + strcspn(p, ",;\""), *stop = end, *number;
+        char *parsed = NULL;
+        char event[128];
+        float at;
+        uint32_t i;
+        while (p < end && isspace((unsigned char)*p)) {
+            p++;
+        }
+        while (stop > p && isspace((unsigned char)stop[-1])) {
+            stop--;
+        }
+        number = stop;
+        while (number > p && !isspace((unsigned char)number[-1])) {
+            number--;
+        }
+        at = (float)strtod(number, &parsed);
+        if (stop > p) {
+            snprintf(event, sizeof event, "%.*s", (int)(number - p), p);
+            for (i = (uint32_t)strlen(event); i > 0u && isspace((unsigned char)event[i - 1u]); i--) {
+                event[i - 1u] = '\0';
+            }
+            if (parsed != stop || event[0] == '\0' || !(at >= 0.0f && at <= duration + 1e-3f) || n == MAX_CLIP_EVENTS) {
+                warn(c, "animation %s: event \"%.*s\" ignored (a name and seconds within %.3f are expected, at most %u)", name,
+                     (int)(stop - p), p, (double)duration, MAX_CLIP_EVENTS);
+            } else {
+                at = at < duration ? at : duration;
+                for (i = n++; i > 0u && out[i - 1u].seconds > at; i--) {
+                    out[i] = out[i - 1u];
+                }
+                out[i].seconds = at;
+                out[i].name_hash = (uint32_t)su_asset_id(event);
+            }
+        }
+        p = *end == ',' || *end == ';' ? end + 1 : end;
+    }
+    return n;
+}
+
+/* travels, per joint: how far any clip moves it, relative to its distance from its parent. */
+static uint32_t cook_clip(Cook *c, size_t index, float *travels) {
+    const cgltf_animation *a = &c->data->animations[index];
+    const Rig *r = c->rig;
+    Track *track = calloc(a->channels_count + 1u, sizeof *track);
+    SuAssetJointPose *frames = NULL;
+    SuAssetClipEvent events[MAX_CLIP_EVENTS];
+    SuAssetClipDesc d;
+    char label[96];
+    double start = 0.0, end = 0.0, rate = 0.0;
+    uint32_t n = 0, st = SU_OK, f, j;
+    size_t i;
+    int got = 0;
+    if (track == NULL) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    snprintf(label, sizeof label, "%s", a->name != NULL ? a->name : "without a name");
+    for (i = 0; i < a->channels_count && got >= 0; i++) {
+        Track *t = &track[n];
+        got = read_track(c, &a->channels[i], t);
+        if (got > 0) {
+            const double span = (double)t->time[t->count - 1u] - t->time[0];
+            start = n == 0u || t->time[0] < start ? t->time[0] : start;
+            end = n == 0u || t->time[t->count - 1u] > end ? t->time[t->count - 1u] : end;
+            if (span > 0.0 && t->curve != cgltf_interpolation_type_step) {
+                rate = fmax(rate, (double)(t->count - 1u) / span);
+            }
+            n++;
+        }
+    }
+    memset(&d, 0, sizeof d);
+    if (got < 0) {
+        msgf(c->msg, "animation %s: a channel's keys are malformed", label);
+        n++; /* its memory */
+        st = SU_E_PARSE;
+    } else if (n == 0u) {
+        warn(c, "animation %s moves no mesh; ignored", label);
+    } else {
+        rate = rate < 15.0 ? 30.0 : rate > 60.0 ? 60.0 : rate;
+        d.skeleton = 0;
+        d.name = a->name;
+        d.duration = (float)(end - start);
+        d.joint_count = r->joint_count;
+        if ((end - start) * rate > 65000.0) {
+            msgf(c->msg, "animation %s is too long (%.0f s)", label, end - start);
+            st = SU_E_RESOURCE_LIMIT;
+        } else {
+            d.frame_count = d.duration > 0.0f ? (uint32_t)fmax(1.0, ceil((end - start) * rate - 0.01)) + 1u : 1u;
+            frames = malloc((size_t)d.frame_count * d.joint_count * sizeof *frames);
+            st = frames != NULL ? SU_OK : SU_E_RESOURCE_LIMIT;
+        }
+    }
+    if (st == SU_OK && n > 0u) {
+        char id[MAX_NAME];
+        for (f = 0; f < d.frame_count; f++) {
+            const double time = d.frame_count > 1u ? start + (end - start) * f / (d.frame_count - 1u) : start;
+            SuAssetJointPose *pose = frames + (size_t)f * d.joint_count;
+            for (j = 0; j < d.joint_count; j++) {
+                pose[j] = r->joint[j].rest;
+            }
+            for (i = 0; i < n; i++) {
+                SuAssetJointPose *p = &pose[track[i].joint];
+                if (track[i].path == cgltf_animation_path_type_rotation) {
+                    track_value(&track[i], time, p->rotation);
+                    unit4(p->rotation);
+                } else {
+                    track_value(&track[i], time, track[i].path == cgltf_animation_path_type_scale ? p->scale : p->translation);
+                }
+            }
+            for (j = 0; j < d.joint_count; j++) {
+                const float *t0 = frames[j].translation, *t1 = pose[j].translation;
+                const float off = fabsf(t1[0] - t0[0]) + fabsf(t1[1] - t0[1]) + fabsf(t1[2] - t0[2]);
+                travels[j] = fmaxf(travels[j], off / (1e-6f + fabsf(t0[0]) + fabsf(t0[1]) + fabsf(t0[2])));
+            }
+        }
+        snprintf(id, sizeof id, "%s/skeleton", c->prefix);
+        d.skeleton = su_asset_id(id);
+        d.frames = frames;
+        d.events = events;
+        d.event_count = read_events(c, a, label, d.duration, events);
+        st = su_asset_writer_add_clip(
+            c->w, res_id(c, "anim", name_unique(a->name, index, anim_name, c->data, c->data->animations_count) ? a->name : NULL, index, ""),
+            &d);
+        if (st != SU_OK) {
+            msgf(c->msg, "animation %s could not be written (status %u)", label, (unsigned)st);
+        } else {
+            c->rep->clips++;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        free(track[i].time);
+        free(track[i].value);
+    }
+    free(track);
+    free(frames);
+    return st;
+}
+
+/* Every animation, then the skeleton. */
+static uint32_t cook_rig(Cook *c) {
+    const Rig *r = c->rig;
+    float travels[SU_ASSET_MAX_JOINTS] = {0};
+    uint32_t root = SU_ASSET_NO_JOINT, st = SU_OK, j;
+    int figure = 0;
+    char name[MAX_NAME];
+    size_t i;
+    for (i = 0; i < c->data->animations_count && st == SU_OK; i++) {
+        st = cook_clip(c, i, travels);
+    }
+    if (st != SU_OK) {
+        return st;
+    }
+    /* what carries the figure: its topmost joint that any clip moves from its place */
+    for (j = 0; j < r->joint_count; j++) {
+        figure |= r->figure[j];
+    }
+    for (j = 0; j < r->joint_count; j++) {
+        if (travels[j] > 1e-3f && r->figure[j] == figure && (root == SU_ASSET_NO_JOINT || r->depth[j] < r->depth[root])) {
+            root = j;
+        }
+    }
+    snprintf(name, sizeof name, "%s/skeleton", c->prefix);
+    st = su_asset_writer_add_skeleton(c->w, su_asset_id(name), r->joint, r->joint_count, r->bind, r->bind_count,
+                                      root == SU_ASSET_NO_JOINT ? 0u : root);
+    if (st != SU_OK) {
+        msgf(c->msg, "the skeleton could not be written (status %u)", (unsigned)st);
+    }
     return st;
 }
 
@@ -1514,6 +2233,13 @@ static int collect(const cgltf_node *n, Placed **list, uint32_t *count, uint32_t
     return 1;
 }
 
+/* Placements that are one object: a base name with LOD suffixes, or a single node. */
+typedef struct Group {
+    uint32_t members[SU_ASSET_MAX_LODS];
+    uint32_t count;
+    int moving;
+} Group;
+
 static float det3(const float *m) {
     return m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
 }
@@ -1525,6 +2251,11 @@ static uint32_t cook_model(Cook *c) {
     uint32_t cap = 0;
     SuAssetModelNode *nodes = NULL;
     uint32_t nn = 0;
+    Group *groups = NULL;
+    uint32_t ng = 0;
+    const cgltf_node **moving = NULL;
+    uint32_t movers = 0;
+    uint8_t *moves = NULL;
     uint8_t *used = NULL;
     uint32_t st = SU_OK;
     uint32_t i;
@@ -1551,20 +2282,20 @@ static uint32_t cook_model(Cook *c) {
     if (st == SU_OK) {
         nodes = calloc(count, sizeof *nodes);
         used = calloc(count, 1);
-        if (nodes == NULL || used == NULL) {
+        groups = calloc(count, sizeof *groups);
+        moving = malloc(count * sizeof *moving);
+        moves = moving_nodes(d);
+        if (nodes == NULL || used == NULL || groups == NULL || moving == NULL || moves == NULL) {
             st = SU_E_RESOURCE_LIMIT;
         }
     }
     for (i = 0; i < count && st == SU_OK; i++) {
         /* A group: this entry plus later unused entries with the same base and a LOD suffix (or the plain base
          * name as LOD 0). Each LOD level keeps the lowest-numbered entry. */
-        uint32_t members[SU_ASSET_MAX_LODS];
+        uint32_t *members = groups[ng].members;
         int levels[SU_ASSET_MAX_LODS];
         uint32_t nm = 0;
         uint32_t j;
-        SuAssetModelNode *mn;
-        float xf[16];
-        int mirrored;
         if (used[i]) {
             continue;
         }
@@ -1606,15 +2337,38 @@ static uint32_t cook_model(Cook *c) {
                 q--;
             }
         }
-        cgltf_node_transform_world(list[members[0]].node, xf);
-        mirrored = det3(xf) < 0.0f;
-        mn = &nodes[nn];
+        groups[ng].count = nm;
+        for (j = 0; j < nm; j++) {
+            const cgltf_node *n = list[members[j]].node;
+            groups[ng].moving |= is_skinned(n) || moves[cgltf_node_index(d, n)];
+        }
+        for (j = 0; j < nm && groups[ng].moving; j++) {
+            moving[movers++] = list[members[j]].node; /* all levels of an object move, or none */
+        }
+        ng++;
+    }
+    if (st == SU_OK && movers > 0u) {
+        st = build_rig(c, moving, movers);
+    } else if (st == SU_OK && d->animations_count > 0u) {
+        warn(c, "%u animations move no mesh; ignored", (unsigned)d->animations_count);
+    }
+    for (i = 0; i < ng && st == SU_OK; i++) {
+        const uint32_t *members = groups[i].members;
+        const uint32_t nm = groups[i].count;
+        const Placed *first = &list[members[0]];
+        SuAssetModelNode *mn = &nodes[nn];
+        float xf[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; /* a moving mesh is stored in model space */
+        int mirrored = 0;
+        uint32_t j;
+        if (!groups[i].moving || c->still) {
+            cgltf_node_transform_world(first->node, xf);
+            mirrored = det3(xf) < 0.0f;
+        }
         memcpy(mn->transform, xf, sizeof xf);
         mn->lod_count = 0;
         for (j = 0; j < nm && st == SU_OK; j++) {
             uint64_t id = 0;
-            st = cook_mesh(c, cgltf_mesh_index(d, list[members[j]].node->mesh), list[members[j]].node->skin, mirrored,
-                           &id);
+            st = cook_mesh(c, list[members[j]].node, groups[i].moving && !c->still, mirrored, &id);
             if (st == SU_OK && id != 0u) {
                 mn->lod_mesh[mn->lod_count] = id;
                 mn->lod_screen[mn->lod_count] = c->lod_screen[mn->lod_count];
@@ -1622,8 +2376,8 @@ static uint32_t cook_model(Cook *c) {
             }
         }
         if (st == SU_OK && mn->lod_count > 0u) {
-            const char *nname = list[members[0]].node->name;
-            mn->name_hash = nname != NULL && nname[0] != '\0' ? (uint32_t)su_asset_id(list[i].base[0] ? list[i].base : nname) : 0u;
+            const char *nname = first->node->name;
+            mn->name_hash = nname != NULL && nname[0] != '\0' ? (uint32_t)su_asset_id(first->base[0] ? first->base : nname) : 0u;
             if (mn->lod_count > 1u) {
                 c->rep->lod_groups++;
             }
@@ -1639,8 +2393,14 @@ static uint32_t cook_model(Cook *c) {
         st = su_asset_writer_add_model(c->w, su_asset_id(name), nodes, nn);
         c->rep->model_nodes = nn;
     }
+    if (st == SU_OK && c->rig != NULL) {
+        st = cook_rig(c);
+    }
     free(list);
     free(nodes);
+    free(groups);
+    free(moving);
+    free(moves);
     free(used);
     return st;
 }
@@ -1731,9 +2491,6 @@ uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options,
         cgltf_free(c.data);
         return SU_E_PARSE;
     }
-    if (c.data->animations_count > 0u) {
-        warn(&c, "%u animations ignored", (unsigned)c.data->animations_count);
-    }
     if (c.data->lights_count > 0u) {
         warn(&c, "%u KHR_lights_punctual lights ignored", (unsigned)c.data->lights_count);
     }
@@ -1753,6 +2510,8 @@ uint32_t su_asset_cook_gltf(const char *path, const SuAssetCookOptions *options,
     free(c.mirror_state);
     free(c.tex_state);
     free(c.mat_done);
+    free(c.moved);
+    rig_free(c.rig);
     cgltf_free(c.data);
     if (st != SU_OK && message != NULL && message[0] == '\0') {
         msgf(message, "%s: cook failed (status %u)", path, (unsigned)st);

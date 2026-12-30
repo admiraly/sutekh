@@ -25,6 +25,7 @@
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
+#include "sutekh/anim.h"
 #include "sutekh/asset.h"
 
 static long g_checks = 0;
@@ -1208,6 +1209,280 @@ static void test_skin_with_color(void) {
     su_asset_pak_close(p);
 }
 
+/* ---------- skeletons and clips ---------- */
+
+/* A vertex as a viewer following the glTF rules would place it: skin matrices, or the node's own transform. */
+static SuVec3f skinned(const SuAssetSkinMeshView *m, uint32_t v, const SuMat4f *palette) {
+    const SuVec3f p = {m->vertices[v].pos[0], m->vertices[v].pos[1], m->vertices[v].pos[2]};
+    SuVec3f sum = {0, 0, 0};
+    int k;
+    for (k = 0; k < 4; k++) {
+        const float w = m->skin[v].weights[k];
+        const SuVec3f q = su_mat4f_transform_point(palette[m->skin[v].joints[k]], p, NULL);
+        sum.x += w * q.x;
+        sum.y += w * q.y;
+        sum.z += w * q.z;
+    }
+    return sum;
+}
+
+#define NEAR3(p, a, b, c)                                                                                          \
+    do {                                                                                                           \
+        const SuVec3f got_ = (p);                                                                                  \
+        CHECK(fabsf(got_.x - (float)(a)) < 2e-3f && fabsf(got_.y - (float)(b)) < 2e-3f && fabsf(got_.z - (float)(c)) < 2e-3f); \
+        if (fabsf(got_.x - (float)(a)) >= 2e-3f || fabsf(got_.y - (float)(b)) >= 2e-3f ||                         \
+            fabsf(got_.z - (float)(c)) >= 2e-3f) {                                                                 \
+            fprintf(stderr, "  got %g %g %g\n", (double)got_.x, (double)got_.y, (double)got_.z);                   \
+        }                                                                                                          \
+    } while (0)
+
+/* A figure as exporters write one: an armature node that turns z-up centimetres into y-up metres, two joints with
+ * inverse bind matrices, a skinned mesh, a sword (no skin) under the hand, a door turned by its own animation, a wheel that
+ * is mirrored and animated, and a rock that keeps still. Every curve kind, integer and float rotations, an animation that
+ * starts late, and events. */
+static void test_scene_animated(void) {
+    G *g = calloc(1, sizeof *g);
+    const float h = sqrtf(0.5f);
+    /* the skinned mesh, in the armature's centimetres: a strip from the hip (z = 100) to the hand (z = 200) */
+    static const float body[12] = {-10, 0, 100, 10, 0, 100, 10, 0, 200, -10, 0, 200};
+    static const float body_nrm[12] = {0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0};
+    static const uint8_t joints[16] = {1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; /* skin joint 0 is the hand */
+    static const float weights[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    static const float ibm[32] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -150, 1,   /* hand: rests at z = 150 */
+                                  1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -100, 1};  /* hip: at z = 100 */
+    /* walk, from 0.5 s to 1.5 s: the hip goes 200 cm along -y; the hand turns by 90 degrees about x (int16 keys) */
+    static const float t2[2] = {0.5f, 1.5f};
+    static const float hip_t[6] = {0, 0, 100, 0, -200, 100};
+    static const float half_t[3] = {0.5f, 1.0f, 1.5f};
+    static const float hand_s[9] = {1, 1, 1, 2, 2, 2, 1, 1, 1};
+    int16_t hand_r[8] = {0, 0, 0, 32767, 0, 0, 0, 0};
+    /* door: 0 to 90 degrees about y; the wheel jumps (STEP) and then glides (CUBICSPLINE) */
+    float door_r[8] = {0, 0, 0, 1, 0, 0, 0, 0};
+    static const float wheel_t[6] = {5, 0, 0, 5, 1, 0};
+    static const float cubic[18] = {0, 0, 0, 5, 0, 0, 0, 3, 0, /* leaves at 3 m/s */ 0, 0, 0, 5, 1, 0, 0, 0, 0};
+    char *rest = calloc(1, 16384);
+    char *json;
+    SuAssetCookReport rep;
+    SuAssetPak *p;
+    SuAssetSkeletonView sk;
+    SuAssetClipView walk, open, cube;
+    SuAssetSkinMeshView body_v, sword, door, wheel;
+    SuAssetMeshView rock;
+    SuAssetModelView model;
+    SuAnimRig rig;
+    SuAssetJointPose pose[16];
+    SuMat4f joint[16], palette[16];
+    SuVec3f d;
+    uint32_t st, hip, hand;
+    char msg[256];
+    int ap, an, ai, aj, aw, ab, tri, at2, at3, a_ht, a_hr, a_hs, a_dr, a_wt, a_wc;
+    hand_r[4] = (int16_t)lrintf(h * 32767.0f);
+    hand_r[7] = (int16_t)lrintf(h * 32767.0f);
+    door_r[5] = h;
+    door_r[7] = h;
+    ap = pos_acc(g, body, 4);
+    an = add_acc(g, body_nrm, sizeof body_nrm, 5126, 4, "VEC3", NULL);
+    ai = add_acc(g, QUAD_IDX, sizeof QUAD_IDX, 5123, 6, "SCALAR", NULL);
+    aj = add_acc(g, joints, sizeof joints, 5121, 4, "VEC4", NULL);
+    aw = add_acc(g, weights, sizeof weights, 5126, 4, "VEC4", NULL);
+    ab = add_acc(g, ibm, sizeof ibm, 5126, 2, "MAT4", NULL);
+    tri = pos_acc(g, QUAD_POS, 4);
+    at2 = add_acc(g, t2, sizeof t2, 5126, 2, "SCALAR", ",\"min\":[0.5],\"max\":[1.5]");
+    at3 = add_acc(g, half_t, sizeof half_t, 5126, 3, "SCALAR", ",\"min\":[0.5],\"max\":[1.5]");
+    a_ht = add_acc(g, hip_t, sizeof hip_t, 5126, 2, "VEC3", NULL);
+    a_hr = add_acc(g, hand_r, sizeof hand_r, 5122, 2, "VEC4", ",\"normalized\":true");
+    a_hs = add_acc(g, hand_s, sizeof hand_s, 5126, 3, "VEC3", NULL);
+    a_dr = add_acc(g, door_r, sizeof door_r, 5126, 2, "VEC4", NULL);
+    a_wt = add_acc(g, wheel_t, sizeof wheel_t, 5126, 2, "VEC3", NULL);
+    a_wc = add_acc(g, cubic, sizeof cubic, 5126, 6, "VEC3", NULL);
+    snprintf(rest, 16384,
+             "\"meshes\":[{\"name\":\"body\",\"primitives\":[{\"attributes\":{\"POSITION\":%d,\"NORMAL\":%d,\"JOINTS_0\":%d,"
+             "\"WEIGHTS_0\":%d},\"indices\":%d}]},{\"name\":\"quad\",\"primitives\":[{\"attributes\":{\"POSITION\":%d},\"indices\":%d}]}],"
+             "\"skins\":[{\"joints\":[2,1],\"inverseBindMatrices\":%d}],"
+             /* the skinned node's own transform must not count */
+             "\"nodes\":[{\"name\":\"Armature\",\"rotation\":[%.9g,0,0,%.9g],\"scale\":[0.01,0.01,0.01],\"children\":[1,3]},"
+             "{\"name\":\"Hip\",\"translation\":[0,0,100],\"children\":[2]},"
+             "{\"name\":\"Hand\",\"translation\":[0,0,50],\"children\":[4]},"
+             "{\"name\":\"Body\",\"mesh\":0,\"skin\":0,\"translation\":[7,7,7]},"
+             "{\"name\":\"Sword\",\"mesh\":1,\"translation\":[0,-20,0],\"scale\":[5,5,5]},"
+             "{\"name\":\"Door\",\"mesh\":1,\"translation\":[3,0,0]},"
+             "{\"name\":\"Wheel\",\"mesh\":1,\"translation\":[5,0,0],\"scale\":[-1,1,1]},"
+             "{\"name\":\"Rock\",\"mesh\":1,\"translation\":[9,0,0]},"
+             "{\"name\":\"Lamp\"}],"
+             "\"animations\":["
+             "{\"name\":\"walk\",\"extras\":{\"other\":[1],\"events\":\"step 0.5, big  hit 0.25; step 1 , nothing, late 4\"},"
+             "\"samplers\":[{\"input\":%d,\"output\":%d},{\"input\":%d,\"output\":%d,\"interpolation\":\"LINEAR\"},{\"input\":%d,\"output\":%d}],"
+             "\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}},"
+             "{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"rotation\"}},{\"sampler\":2,\"target\":{\"node\":2,\"path\":\"scale\"}}]},"
+             "{\"name\":\"open\",\"samplers\":[{\"input\":%d,\"output\":%d},{\"input\":%d,\"output\":%d,\"interpolation\":\"STEP\"}],"
+             "\"channels\":[{\"sampler\":0,\"target\":{\"node\":5,\"path\":\"rotation\"}},{\"sampler\":1,\"target\":{\"node\":6,\"path\":\"translation\"}}]},"
+             "{\"samplers\":[{\"input\":%d,\"output\":%d,\"interpolation\":\"CUBICSPLINE\"}],"
+             "\"channels\":[{\"sampler\":0,\"target\":{\"node\":6,\"path\":\"translation\"}}]},"
+             "{\"name\":\"lamp\",\"samplers\":[{\"input\":%d,\"output\":%d}],"
+             "\"channels\":[{\"sampler\":0,\"target\":{\"node\":8,\"path\":\"translation\"}}]}],"
+             "\"scenes\":[{\"nodes\":[0,5,6,7,8]}]",
+             ap, an, aj, aw, ai, tri, ai, ab, (double)-h, (double)h, at2, a_ht, at2, a_hr, at3, a_hs, at2, a_dr, at2, a_wt, at2, a_wc,
+             at2, a_ht);
+    json = gltf_json(g, "animated.bin", rest);
+    write_file("animated.bin", g->bin, g->n);
+    write_file("animated.gltf", json, strlen(json));
+    free(json);
+    free(rest);
+    free(g);
+    p = cook("animated.gltf", "an", &rep, &st, msg);
+    CHECK(st == SU_OK && p != NULL);
+    if (p == NULL) {
+        fprintf(stderr, "scene animated: %s\n", msg);
+        return;
+    }
+    CHECK(rep.joints == 6u && rep.clips == 3u && rep.meshes == 5u && rep.model_nodes == 5u);
+    CHECK(rep.warnings == 3u); /* "nothing", "late 4", and the lamp that no mesh hangs from */
+    CHECK(strstr(rep.first_warning, "nothing") != NULL);
+    CHECK(su_asset_pak_skeleton(p, su_asset_id("an/skeleton"), &sk) == SU_OK && su_anim_rig_init(&rig, &sk) == SU_OK);
+    CHECK(su_asset_pak_clip(p, su_asset_id("an/anim/walk"), &walk) == SU_OK);
+    CHECK(su_asset_pak_clip(p, su_asset_id("an/anim/open"), &open) == SU_OK);
+    CHECK(su_asset_pak_clip(p, su_asset_id("an/anim/#2"), &cube) == SU_OK);
+    CHECK(su_asset_pak_mesh_skin(p, su_asset_id("an/mesh/body"), &body_v) == SU_OK);
+    CHECK(su_asset_pak_mesh_skin(p, su_asset_id("an/mesh/quad"), &sword) == SU_OK); /* the first to be placed */
+    CHECK(su_asset_pak_mesh_skin(p, su_asset_id("an/mesh/quad#5"), &door) == SU_OK);
+    CHECK(su_asset_pak_mesh_skin(p, su_asset_id("an/mesh/quad#6"), &wheel) == SU_OK);
+    CHECK(su_asset_pak_mesh(p, su_asset_id("an/mesh/quad#still"), &rock) == SU_OK && rock.header->flags == 0u);
+    CHECK(su_asset_pak_model(p, su_asset_id("an/model"), &model) == SU_OK);
+    if (g_fail > 0) {
+        su_asset_pak_close(p);
+        return;
+    }
+    hip = su_anim_joint(&rig, "Hip");
+    hand = su_anim_joint(&rig, "Hand");
+    CHECK(hip == 1u && hand == 2u && sk.joints[hand].parent == hip && sk.joints[hip].parent == 0u);
+    CHECK(su_anim_joint(&rig, "Rock") == SU_ASSET_NO_JOINT && su_anim_joint(&rig, "Lamp") == SU_ASSET_NO_JOINT);
+    CHECK(sk.header->root == hip); /* it carries the figure; the sliding wheel is not part of one */
+    CHECK(sk.header->bind_count == 5u);
+    /* stored where they rest: metres, y up */
+    NEAR3(((SuVec3f){body_v.vertices[0].pos[0], body_v.vertices[0].pos[1], body_v.vertices[0].pos[2]}), -0.1, 1.0, 0.0);
+    NEAR3(((SuVec3f){body_v.vertices[2].pos[0], body_v.vertices[2].pos[1], body_v.vertices[2].pos[2]}), 0.1, 2.0, 0.0);
+    NEAR3(((SuVec3f){body_v.vertices[0].normal[0], body_v.vertices[0].normal[1], body_v.vertices[0].normal[2]}), 0, 0, 1);
+    NEAR3(((SuVec3f){door.vertices[2].pos[0], door.vertices[2].pos[1], door.vertices[2].pos[2]}), 4, 1, 0);
+    /* mirrored: x runs the other way, the front stays in front */
+    NEAR3(((SuVec3f){wheel.vertices[2].pos[0], wheel.vertices[2].pos[1], wheel.vertices[2].pos[2]}), 4, 1, 0);
+    NEAR3(((SuVec3f){wheel.vertices[2].normal[0], wheel.vertices[2].normal[1], wheel.vertices[2].normal[2]}), 0, 0, 1);
+    {
+        const SuAssetVertex *a = &wheel.vertices[wheel.indices[0]], *b = &wheel.vertices[wheel.indices[1]],
+                            *c = &wheel.vertices[wheel.indices[2]];
+        CHECK((b->pos[0] - a->pos[0]) * (c->pos[1] - a->pos[1]) - (b->pos[1] - a->pos[1]) * (c->pos[0] - a->pos[0]) > 0.0f);
+    }
+    {
+        uint32_t i, still = 0;
+        for (i = 0; i < model.header->node_count; i++) {
+            const float *m = model.nodes[i].transform;
+            CHECK(m[0] == 1.0f && m[5] == 1.0f && m[10] == 1.0f);
+            still += m[12] == 9.0f;
+            CHECK(m[12] == 9.0f || m[12] == 0.0f); /* only the rock has a place of its own */
+        }
+        CHECK(still == 1u);
+    }
+    /* at rest */
+    su_anim_rest(&rig, pose);
+    su_anim_model(&rig, pose, joint);
+    CHECK(su_anim_palette(&rig, joint, palette) == 5u);
+    NEAR3(skinned(&body_v, 2, palette), 0.1, 2.0, 0.0);
+    NEAR3(skinned(&sword, 2, palette), 0.05, 1.5, 0.15); /* its corner at (1, 1), 5 cm large, 20 cm before the hand */
+    /* walk: 1 s, from the first key on. Half way: the hip 1 m further, the hand turned by 45 degrees and twice as large */
+    CHECK(fabsf(walk.header->duration - 1.0f) < 1e-6f && walk.header->frame_count == 31u);
+    CHECK(walk.header->event_count == 3u && walk.events[0].name_hash == (uint32_t)su_asset_id("big  hit") &&
+          fabsf(walk.events[0].seconds - 0.25f) < 1e-6f && walk.events[2].seconds == 1.0f &&
+          walk.events[1].name_hash == (uint32_t)su_asset_id("step"));
+    su_anim_sample(&rig, &walk, 0.5f, 0, pose);
+    su_anim_model(&rig, pose, joint);
+    (void)su_anim_palette(&rig, joint, palette);
+    NEAR3(skinned(&body_v, 0, palette), -0.1, 1.0, 1.0);
+    /* the body's top is 0.5 m above the hand: twice as far, leaning by 45 degrees towards the armature's -y (+z) */
+    NEAR3(skinned(&body_v, 3, palette), -0.2, 1.5 + h, 1.0 + h);
+    d = su_anim_travel(&rig, &walk, 0.0f, 1.0f, 0);
+    CHECK(fabsf(d.z - 2.0f) < 1e-3f && fabsf(d.x) < 1e-4f);
+    /* the end of the turn: a quarter; what was before the hand is now under it */
+    su_anim_sample(&rig, &walk, 1.0f, 0, pose);
+    su_anim_model(&rig, pose, joint);
+    (void)su_anim_palette(&rig, joint, palette);
+    NEAR3(skinned(&sword, 2, palette), 0.05, 1.5 - 0.15, 2.0);
+    /* open: the door turns about its own place, the wheel jumps at the end and not before */
+    su_anim_sample(&rig, &open, 1.0f, 0, pose);
+    su_anim_model(&rig, pose, joint);
+    (void)su_anim_palette(&rig, joint, palette);
+    NEAR3(skinned(&door, 2, palette), 3, 1, -1);
+    NEAR3(skinned(&wheel, 2, palette), 4, 2, 0);
+    su_anim_sample(&rig, &open, 0.95f, 0, pose);
+    su_anim_model(&rig, pose, joint);
+    (void)su_anim_palette(&rig, joint, palette);
+    NEAR3(skinned(&wheel, 2, palette), 4, 1, 0);
+    /* the spline: p(u) = 3 (u^3 - 2u^2 + u) + 3u^2 - 2u^3 */
+    su_anim_sample(&rig, &cube, 0.5f, 0, pose);
+    su_anim_model(&rig, pose, joint);
+    (void)su_anim_palette(&rig, joint, palette);
+    NEAR3(skinned(&wheel, 0, palette), 6, -1 + 0.875, 0);
+    su_asset_pak_close(p);
+}
+
+/* What cannot be animated is refused or reported, never cooked into something else. */
+static void test_animation_limits(void) {
+    static const float t_bad[2] = {1.0f, 1.0f}, t_ok[2] = {0.0f, 1.0f};
+    static const float move[6] = {0, 0, 0, 1, 0, 0};
+    int variant;
+    for (variant = 0; variant < 5; variant++) {
+        G *g = calloc(1, sizeof *g);
+        char *rest = calloc(1, 65536);
+        char *json;
+        SuAssetCookReport rep;
+        SuAssetPak *p;
+        SuAssetMeshView mv;
+        uint32_t st;
+        char msg[256];
+        int i;
+        const int ap = pos_acc(g, QUAD_POS, 4), ai = add_acc(g, QUAD_IDX, sizeof QUAD_IDX, 5123, 6, "SCALAR", NULL);
+        const int at = variant == 0 ? add_acc(g, t_bad, sizeof t_bad, 5126, 2, "SCALAR", NULL)
+                                    : add_acc(g, t_ok, sizeof t_ok, 5126, 2, "SCALAR", NULL);
+        const int am = variant == 1 ? add_acc(g, move, sizeof(float) * 4u, 5126, 2, "VEC2", NULL)
+                                    : add_acc(g, move, sizeof move, 5126, 2, "VEC3", NULL);
+        appendf(rest, 65536,
+                "\"meshes\":[{\"name\":\"q\",\"primitives\":[{\"attributes\":{\"POSITION\":%d},\"indices\":%d}]}],"
+                "\"animations\":[{\"name\":\"a\",\"samplers\":[{\"input\":%d,\"output\":%d}],"
+                "\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}]}],", ap, ai, at, am);
+        if (variant == 2) { /* a chain of 300 joints */
+            appendf(rest, 65536, "\"nodes\":[");
+            for (i = 0; i < 299; i++) {
+                appendf(rest, 65536, "{\"children\":[%d]%s},", i + 1, i % 2 == 0 ? "" : ",\"translation\":[0,0.01,0]");
+            }
+            appendf(rest, 65536, "{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}]");
+        } else if (variant == 3) { /* LODs of a moving object: the second level moves with it, wherever its node is */
+            appendf(rest, 65536, "\"nodes\":[{\"name\":\"box_LOD0\",\"mesh\":0},{\"name\":\"box_LOD1\",\"mesh\":0,\"translation\":[0,2,0]}],"
+                                 "\"scenes\":[{\"nodes\":[0,1]}]");
+        } else if (variant == 4) { /* flattened at rest: nothing to undo, so it is stored as it is */
+            appendf(rest, 65536, "\"nodes\":[{\"mesh\":0,\"scale\":[0,0,0]}],\"scenes\":[{\"nodes\":[0]}]");
+        } else {
+            appendf(rest, 65536, "\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}]");
+        }
+        json = gltf_json(g, "limits.bin", rest);
+        write_file("limits.bin", g->bin, g->n);
+        write_file("limits.gltf", json, strlen(json));
+        p = cook("limits.gltf", "li", &rep, &st, msg);
+        if (variant < 2) {
+            CHECK(st == SU_E_PARSE && p == NULL && msg[0] != '\0');
+        } else if (variant == 2) {
+            /* too deep for the walk over the scene, or too large for a skeleton: either way it says so */
+            CHECK((st != SU_OK && msg[0] != '\0') || (p != NULL && rep.warnings == 1u && rep.joints == 0u && rep.clips == 0u));
+        } else {
+            CHECK(st == SU_OK && p != NULL && rep.joints == (variant == 3 ? 2u : 1u) && rep.clips == 1u && rep.warnings == 0u);
+            CHECK(su_asset_pak_mesh(p, su_asset_id("li/mesh/q"), &mv) == SU_OK && mv.header->flags == SU_ASSET_MESH_FLAG_SKINNED);
+            CHECK(fabsf(mv.vertices[2].pos[0] - 1.0f) < 1e-6f);
+            CHECK(rep.lod_groups == (variant == 3 ? 1u : 0u) && rep.meshes == (variant == 3 ? 2u : 1u));
+        }
+        su_asset_pak_close(p);
+        free(json);
+        free(rest);
+        free(g);
+    }
+}
+
 /* Reject unsupported scalar encodings before cgltf's read_uint can silently yield joint zero. */
 static void test_skin_component_types(void) {
     int variant;
@@ -1293,6 +1568,8 @@ int main(int argc, char **argv) {
     test_scene_skin();
     test_skin_with_color();
     test_skin_component_types();
+    test_scene_animated();
+    test_animation_limits();
     test_errors();
     test_loader();
     printf("test_asset_gltf: %ld checks, %ld failures\n", g_checks, g_fail);

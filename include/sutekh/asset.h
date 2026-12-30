@@ -49,10 +49,13 @@ extern "C" {
 #define SU_ASSET_MATERIAL 3u
 #define SU_ASSET_MODEL 4u
 #define SU_ASSET_HUD_FONT 5u
+#define SU_ASSET_SKELETON 6u
+#define SU_ASSET_CLIP 7u
 
 /* Stable resource id of a name: the first 8 bytes (little-endian) of SHA-256("sutekh.asset.v1:" + name), with 0
  * mapped to 1 (0 means "none"). The importer names resources "<asset>/mesh/<mesh>", "<asset>/tex/<image>.<srgb|
- * linear>", "<asset>/mat/<material>", "<asset>/model" (glTF names when present and unique, else "#<index>"). */
+ * linear>", "<asset>/mat/<material>", "<asset>/model", "<asset>/skeleton", "<asset>/anim/<animation>" (glTF names when
+ * present and unique, else "#<index>"). */
 uint64_t su_asset_id(const char *name);
 
 /* ---- payload types ---- */
@@ -382,6 +385,92 @@ typedef struct SuAssetModelView {
     const SuAssetModelNode *nodes;
 } SuAssetModelView;
 
+/* ---- skeletons and clips (sutekh/anim.h plays them) ----
+ *
+ * A skeleton is a hierarchy of joints and a list of binds. The skin stream of a mesh (SuAssetSkinVertex.joints) names
+ * binds, and so do the matrices of SuRenderFrameDesc.skin_matrices: matrix k is the joint's model-space matrix times
+ * bind k's inverse. Skinned meshes are stored where the bind pose puts them in model space, so a model without joint
+ * matrices is drawn in its bind pose. */
+#define SU_ASSET_NO_JOINT 0xFFFFFFFFu
+
+/* 40 bytes: a joint relative to its parent (or to the model, without one). Rotation x, y, z, w. */
+typedef struct SuAssetJointPose {
+    float translation[3];
+    float rotation[4];
+    float scale[3];
+} SuAssetJointPose;
+
+/* 48 bytes. */
+typedef struct SuAssetJoint {
+    uint32_t parent;           /* an earlier joint, or SU_ASSET_NO_JOINT */
+    uint32_t name_hash;        /* low 32 bits of su_asset_id(node name), 0 if unnamed */
+    SuAssetJointPose rest;     /* where the joint is when no clip moves it */
+} SuAssetJoint;
+
+/* 80 bytes. */
+typedef struct SuAssetBind {
+    uint32_t joint;
+    uint32_t reserved[3];      /* zero */
+    float inverse[16];         /* from model space to the joint's space in the bind pose, column-major */
+} SuAssetBind;
+
+/* 32 bytes, followed by joint_count SuAssetJoint and bind_count SuAssetBind. */
+typedef struct SuAssetSkeletonHeader {
+    uint32_t joint_count;      /* 1..SU_ASSET_MAX_JOINTS */
+    uint32_t bind_count;       /* 0..SU_ASSET_MAX_JOINTS */
+    uint32_t root;             /* the joint that carries the figure through the world (root motion) */
+    uint32_t reserved[5];      /* zero */
+} SuAssetSkeletonHeader;
+
+typedef struct SuAssetSkeletonView {
+    uint64_t id;
+    const SuAssetSkeletonHeader *header;
+    const SuAssetJoint *joints;
+    const SuAssetBind *binds;
+} SuAssetSkeletonView;
+
+#define SU_ASSET_CLIP_ROTATES 0x1u
+#define SU_ASSET_CLIP_MOVES 0x2u
+#define SU_ASSET_CLIP_SCALES 0x4u
+
+/* 16 bytes: where a joint's keys start. A set bit in animated means frame_count keys, a clear one a single key. */
+typedef struct SuAssetClipTrack {
+    uint32_t rotation, translation, scale;
+    uint32_t animated;         /* SU_ASSET_CLIP_ROTATES, _MOVES, _SCALES */
+} SuAssetClipTrack;
+
+/* 8 bytes: a named moment (a foot touches the ground, a blade reaches its target). */
+typedef struct SuAssetClipEvent {
+    float seconds;             /* 0..duration, in rising order */
+    uint32_t name_hash;        /* low 32 bits of su_asset_id(name) */
+} SuAssetClipEvent;
+
+/* 64 bytes, followed by joint_count SuAssetClipTrack, rotation_count x 4 int16 (x, y, z, w, 32767 = 1; the shorter way
+ * from key to key), translation_count x 3 float, scale_count x 3 float and event_count SuAssetClipEvent. Key i of an
+ * animated track is at i * duration / (frame_count - 1). */
+typedef struct SuAssetClipHeader {
+    uint64_t skeleton;         /* the skeleton it was made for; may be in another pack */
+    float duration;            /* seconds, >= 0 */
+    uint32_t frame_count;      /* >= 1; >= 2 when the duration is not 0 */
+    uint32_t joint_count;      /* that of the skeleton */
+    uint32_t rotation_count;
+    uint32_t translation_count;
+    uint32_t scale_count;
+    uint32_t event_count;
+    uint32_t name_hash;        /* low 32 bits of su_asset_id(animation name), 0 if unnamed */
+    uint32_t reserved[6];      /* zero */
+} SuAssetClipHeader;
+
+typedef struct SuAssetClipView {
+    uint64_t id;
+    const SuAssetClipHeader *header;
+    const SuAssetClipTrack *tracks;
+    const int16_t *rotations;
+    const float *translations;
+    const float *scales;
+    const SuAssetClipEvent *events;
+} SuAssetClipView;
+
 /* ---- reading packs ---- */
 
 typedef struct SuAssetPak SuAssetPak;
@@ -427,6 +516,8 @@ uint32_t su_asset_pak_paint(const SuAssetPak *pak, uint64_t id, SuAssetPaint *ou
 /* The toon part of a material entry of type_version SU_ASSET_MATERIAL_TOON_VERSION (SU_E_INVALID_ARGUMENT otherwise). */
 uint32_t su_asset_pak_toon(const SuAssetPak *pak, uint64_t id, SuAssetToon *out);
 uint32_t su_asset_pak_model(const SuAssetPak *pak, uint64_t id, SuAssetModelView *out);
+uint32_t su_asset_pak_skeleton(const SuAssetPak *pak, uint64_t id, SuAssetSkeletonView *out);
+uint32_t su_asset_pak_clip(const SuAssetPak *pak, uint64_t id, SuAssetClipView *out);
 
 /* Borrows a validated font from the pack. Use sutekh/hud_font.h for the complete view type. */
 uint32_t su_asset_pak_hud_font(const SuAssetPak *pak, uint64_t id, struct SuHudFont *out);
@@ -461,6 +552,22 @@ uint32_t su_asset_writer_add_paint_material(SuAssetWriter *w, uint64_t id, const
 /* A toon material (type_version 3): m and t are validated both here and when the pack is opened. */
 uint32_t su_asset_writer_add_toon_material(SuAssetWriter *w, uint64_t id, const SuAssetMaterial *m, const SuAssetToon *t);
 uint32_t su_asset_writer_add_model(SuAssetWriter *w, uint64_t id, const SuAssetModelNode *nodes, uint32_t node_count);
+/* SU_E_INVALID_ARGUMENT when a parent does not come before its child, a rotation is not of unit length, a value is not
+ * finite, a bind or the root names no joint, or a count is out of range. */
+uint32_t su_asset_writer_add_skeleton(SuAssetWriter *w, uint64_t id, const SuAssetJoint *joints, uint32_t joint_count,
+                                      const SuAssetBind *binds, uint32_t bind_count, uint32_t root);
+typedef struct SuAssetClipDesc {
+    uint64_t skeleton;                 /* id */
+    const char *name;                  /* NULL: unnamed */
+    float duration;                    /* seconds */
+    uint32_t joint_count;
+    uint32_t frame_count;              /* evenly spaced from 0 to duration, both included */
+    const SuAssetJointPose *frames;    /* frames[frame * joint_count + joint] */
+    const SuAssetClipEvent *events;    /* in rising order of time; NULL: none */
+    uint32_t event_count;
+} SuAssetClipDesc;
+/* Joints that keep still take one key. */
+uint32_t su_asset_writer_add_clip(SuAssetWriter *w, uint64_t id, const SuAssetClipDesc *d);
 /* Copies a validated SUF1 font payload into the writer. */
 uint32_t su_asset_writer_add_hud_font(SuAssetWriter *w, uint64_t id, const void *bytes, size_t size);
 /* Builds the pack (entries sorted by id) into a malloc'd buffer the caller frees with free(). The writer is left
@@ -494,14 +601,20 @@ typedef struct SuAssetCookReport {
     uint64_t vertices;
     uint64_t triangles;
     uint64_t texture_bytes;
-    uint32_t warnings;         /* skipped features (animation, skins, morph targets, non-triangle primitives...) */
+    uint32_t warnings;         /* skipped features (morph targets, non-triangle primitives...) */
     char first_warning[160];
+    uint32_t joints;           /* of the skeleton, 0 when there is none */
+    uint32_t clips;
 } SuAssetCookReport;
 
 /* Imports a .gltf (external or data-URI buffers and images) or .glb file and cooks it into a pack (malloc'd; free
  * with free()). Every node of the default scene (or of scene 0, or every root node when there is no scene) that
  * has a mesh becomes a model node with its flattened world transform; nodes named "<base>_LOD<n>" are grouped as
  * LODs of "<base>" (or "<base>_LOD0"); nodes with a mirroring transform use a winding-flipped copy of their mesh.
+ * Skins and animated nodes become one skeleton, "<asset>/skeleton", and every animation a clip on it, from its first key
+ * to its last, evenly resampled at the file's own key rate (30 a second when keys are sparse, 60 at most). A mesh without a skin that hangs from a joint or an animated node moves with it, as if
+ * skinned to it alone. A text property "events" in an animation's extras (in Blender: a custom property of the action),
+ * such as "hit 0.32, step 0.5", gives the clip its named moments, in seconds from its start.
  * Missing normals are computed flat (the glTF rule), missing tangents from UVs. Images: PNG and JPEG (decoded to
  * RGBA8, mips generated with an sRGB-correct box filter for colour slots), KTX2 with RGBA8, BCn or ASTC data and no
  * supercompression. Status: SU_E_UNSUPPORTED_METHOD when built without the importer, SU_E_IO, SU_E_PARSE (with the

@@ -17,6 +17,7 @@ set(_sutekh_public_libraries
     render_util su_render_util        # portable render helpers (render.h math, haze, lights, particles)
     ui su_ui                          # ui.h (Clay-backed host UI, optional)
     asset su_asset                    # asset.h, dds.h (cooked packs)
+    anim su_anim                      # anim.h (skeletons, clips, characters)
     asset_import su_asset_import      # glTF importer (a stub that reports the missing importer without cgltf/stb)
     audio su_audio                    # audio.h, audio_asset.h, audio_spatial.h, audio_stream_async.h
     audio_events su_audio_events      # audio_event.h, audio_graph.h, audio_bus.h, audio_parameter.h, ...

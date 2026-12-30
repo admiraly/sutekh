@@ -653,6 +653,182 @@ uint32_t su_asset_writer_add_model(SuAssetWriter *w, uint64_t id, const SuAssetM
     return writer_put(w, id, SU_ASSET_MODEL, buf, size);
 }
 
+static int pose_valid(const SuAssetJointPose *p) {
+    const float *q = p->rotation;
+    const float l = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    return finite_n(p->translation, 3u) && finite_n(q, 4u) && finite_n(p->scale, 3u) && l > 0.98f && l < 1.02f;
+}
+
+static int skeleton_valid(const SuAssetSkeletonHeader *h, const SuAssetJoint *j, const SuAssetBind *b) {
+    uint32_t i;
+    if (h->joint_count == 0u || h->joint_count > SU_ASSET_MAX_JOINTS || h->bind_count > SU_ASSET_MAX_JOINTS ||
+        h->root >= h->joint_count) {
+        return 0;
+    }
+    for (i = 0; i < h->joint_count; i++) {
+        if ((j[i].parent != SU_ASSET_NO_JOINT && j[i].parent >= i) || !pose_valid(&j[i].rest)) {
+            return 0;
+        }
+    }
+    for (i = 0; i < h->bind_count; i++) {
+        if (b[i].joint >= h->joint_count || !finite_n(b[i].inverse, 16u) ||
+            (b[i].reserved[0] | b[i].reserved[1] | b[i].reserved[2]) != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+uint32_t su_asset_writer_add_skeleton(SuAssetWriter *w, uint64_t id, const SuAssetJoint *joints, uint32_t joint_count,
+                                      const SuAssetBind *binds, uint32_t bind_count, uint32_t root) {
+    SuAssetSkeletonHeader h;
+    uint8_t *buf;
+    memset(&h, 0, sizeof h);
+    h.joint_count = joint_count;
+    h.bind_count = bind_count;
+    h.root = root;
+    if (w == NULL || joints == NULL || (binds == NULL && bind_count > 0u) || !skeleton_valid(&h, joints, binds)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    buf = malloc(sizeof h + joint_count * sizeof *joints + bind_count * sizeof *binds);
+    if (buf == NULL) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    memcpy(buf, &h, sizeof h);
+    memcpy(buf + sizeof h, joints, joint_count * sizeof *joints);
+    if (bind_count > 0u) {
+        memcpy(buf + sizeof h + joint_count * sizeof *joints, binds, bind_count * sizeof *binds);
+    }
+    return writer_put(w, id, SU_ASSET_SKELETON, buf, sizeof h + joint_count * sizeof *joints + bind_count * sizeof *binds);
+}
+
+/* The largest change of n floats of a joint over all frames, against its first frame. */
+static float spread(const SuAssetClipDesc *d, uint32_t joint, size_t field, uint32_t n) {
+    const float *first = (const float *)((const uint8_t *)&d->frames[joint] + field);
+    float most = 0.0f;
+    uint32_t f, k;
+    for (f = 1; f < d->frame_count; f++) {
+        const float *v = (const float *)((const uint8_t *)&d->frames[(size_t)f * d->joint_count + joint] + field);
+        for (k = 0; k < n; k++) {
+            most = fmaxf(most, fabsf(v[k] - first[k]) / fmaxf(1.0f, fabsf(first[k])));
+        }
+    }
+    return most;
+}
+
+static float turned_by(const SuAssetClipDesc *d, uint32_t joint) {
+    const float *a = d->frames[joint].rotation;
+    float most = 0.0f;
+    uint32_t f, k;
+    for (f = 1; f < d->frame_count; f++) {
+        const float *b = d->frames[(size_t)f * d->joint_count + joint].rotation;
+        const float s = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0.0f ? -1.0f : 1.0f;
+        for (k = 0; k < 4u; k++) {
+            most = fmaxf(most, fabsf(s * b[k] - a[k]));
+        }
+    }
+    return most;
+}
+
+static size_t clip_size(const SuAssetClipHeader *h) {
+    return sizeof *h + (size_t)h->joint_count * sizeof(SuAssetClipTrack) + (size_t)h->rotation_count * 8u +
+           ((size_t)h->translation_count + h->scale_count) * 12u + (size_t)h->event_count * sizeof(SuAssetClipEvent);
+}
+
+static void clip_view(const uint8_t *b, SuAssetClipView *v) {
+    v->header = (const SuAssetClipHeader *)b;
+    v->tracks = (const SuAssetClipTrack *)(b + sizeof(SuAssetClipHeader));
+    v->rotations = (const int16_t *)(v->tracks + v->header->joint_count);
+    v->translations = (const float *)(v->rotations + (size_t)v->header->rotation_count * 4u);
+    v->scales = v->translations + (size_t)v->header->translation_count * 3u;
+    v->events = (const SuAssetClipEvent *)(v->scales + (size_t)v->header->scale_count * 3u);
+}
+
+#define MAX_CLIP_FRAMES 65536u
+
+static int events_valid(const SuAssetClipEvent *e, uint32_t count, float duration) {
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        if (!(e[i].seconds >= (i > 0u ? e[i - 1u].seconds : 0.0f) && e[i].seconds <= duration)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+uint32_t su_asset_writer_add_clip(SuAssetWriter *w, uint64_t id, const SuAssetClipDesc *d) {
+    SuAssetClipHeader h;
+    SuAssetClipTrack track[SU_ASSET_MAX_JOINTS];
+    SuAssetClipView v;
+    uint32_t j, f, k;
+    uint8_t *buf;
+    if (w == NULL || d == NULL || d->frames == NULL || d->joint_count == 0u || d->joint_count > SU_ASSET_MAX_JOINTS ||
+        d->frame_count == 0u || d->frame_count > MAX_CLIP_FRAMES || !(d->duration >= 0.0f) || !isfinite(d->duration) ||
+        (d->frame_count == 1u && d->duration > 0.0f) || (d->events == NULL && d->event_count > 0u) ||
+        d->event_count > MAX_CLIP_FRAMES || !events_valid(d->events, d->event_count, d->duration)) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    for (j = 0; j < d->joint_count * d->frame_count; j++) {
+        if (!pose_valid(&d->frames[j])) {
+            return SU_E_INVALID_ARGUMENT;
+        }
+    }
+    memset(&h, 0, sizeof h);
+    h.skeleton = d->skeleton;
+    h.duration = d->duration;
+    h.frame_count = d->frame_count;
+    h.joint_count = d->joint_count;
+    h.event_count = d->event_count;
+    h.name_hash = d->name != NULL && d->name[0] != '\0' ? (uint32_t)su_asset_id(d->name) : 0u;
+    for (j = 0; j < d->joint_count; j++) {
+        track[j].animated = (turned_by(d, j) > 4e-5f ? SU_ASSET_CLIP_ROTATES : 0u) |
+                            (spread(d, j, offsetof(SuAssetJointPose, translation), 3) > 1e-5f ? SU_ASSET_CLIP_MOVES : 0u) |
+                            (spread(d, j, offsetof(SuAssetJointPose, scale), 3) > 1e-5f ? SU_ASSET_CLIP_SCALES : 0u);
+        track[j].rotation = h.rotation_count;
+        track[j].translation = h.translation_count;
+        track[j].scale = h.scale_count;
+        h.rotation_count += (track[j].animated & SU_ASSET_CLIP_ROTATES) != 0u ? d->frame_count : 1u;
+        h.translation_count += (track[j].animated & SU_ASSET_CLIP_MOVES) != 0u ? d->frame_count : 1u;
+        h.scale_count += (track[j].animated & SU_ASSET_CLIP_SCALES) != 0u ? d->frame_count : 1u;
+    }
+    buf = calloc(1, clip_size(&h));
+    if (buf == NULL) {
+        return SU_E_RESOURCE_LIMIT;
+    }
+    memcpy(buf, &h, sizeof h);
+    memcpy(buf + sizeof h, track, d->joint_count * sizeof track[0]);
+    clip_view(buf, &v);
+    for (j = 0; j < d->joint_count; j++) {
+        int16_t *q = (int16_t *)v.rotations + (size_t)track[j].rotation * 4u;
+        float *t = (float *)v.translations + (size_t)track[j].translation * 3u;
+        float *s = (float *)v.scales + (size_t)track[j].scale * 3u;
+        for (f = 0; f < d->frame_count; f++) {
+            const SuAssetJointPose *p = &d->frames[(size_t)f * d->joint_count + j];
+            if (f == 0u || (track[j].animated & SU_ASSET_CLIP_ROTATES) != 0u) {
+                const float l = sqrtf(p->rotation[0] * p->rotation[0] + p->rotation[1] * p->rotation[1] +
+                                      p->rotation[2] * p->rotation[2] + p->rotation[3] * p->rotation[3]);
+                float near = 0.0f;
+                for (k = 0; k < 4u && f > 0u; k++) {
+                    near += p->rotation[k] * (float)q[(size_t)(f - 1u) * 4u + k];
+                }
+                for (k = 0; k < 4u; k++) {
+                    q[(size_t)f * 4u + k] = (int16_t)lrintf(p->rotation[k] / l * (near < 0.0f ? -32767.0f : 32767.0f));
+                }
+            }
+            if (f == 0u || (track[j].animated & SU_ASSET_CLIP_MOVES) != 0u) {
+                memcpy(t + (size_t)f * 3u, p->translation, sizeof p->translation);
+            }
+            if (f == 0u || (track[j].animated & SU_ASSET_CLIP_SCALES) != 0u) {
+                memcpy(s + (size_t)f * 3u, p->scale, sizeof p->scale);
+            }
+        }
+    }
+    if (d->event_count > 0u) {
+        memcpy((void *)v.events, d->events, d->event_count * sizeof *d->events);
+    }
+    return writer_put(w, id, SU_ASSET_CLIP, buf, clip_size(&h));
+}
+
 uint32_t su_asset_writer_add_hud_font(SuAssetWriter *w, uint64_t id, const void *bytes, size_t size) {
     SuHudFont font;
     uint8_t *copy;
@@ -1017,6 +1193,85 @@ static uint32_t check_model(const SuAssetPak *p, uint32_t ei, char *msg) {
     return SU_OK;
 }
 
+static uint32_t check_skeleton(const SuAssetPak *p, uint32_t ei, char *msg) {
+    const uint8_t *b = payload(p, ei);
+    const uint64_t size = p->entries[ei].size;
+    SuAssetSkeletonHeader h;
+    uint32_t i, reserved = 0;
+    memset(&h, 0, sizeof h);
+    if (size >= sizeof h) {
+        memcpy(&h, b, sizeof h);
+    }
+    for (i = 0; i < sizeof h.reserved / sizeof h.reserved[0]; i++) {
+        reserved |= h.reserved[i];
+    }
+    if (size != sizeof h + (uint64_t)h.joint_count * sizeof(SuAssetJoint) + (uint64_t)h.bind_count * sizeof(SuAssetBind) ||
+        reserved != 0u ||
+        !skeleton_valid(&h, (const SuAssetJoint *)(b + sizeof h),
+                        (const SuAssetBind *)(b + sizeof h + (size_t)h.joint_count * sizeof(SuAssetJoint)))) {
+        msgf(msg, "skeleton %016llx: invalid", (unsigned long long)p->entries[ei].id);
+        return SU_E_PARSE;
+    }
+    return SU_OK;
+}
+
+static int keys_fit(uint32_t first, int animated, uint32_t frames, uint32_t count) {
+    const uint32_t need = animated ? frames : 1u;
+    return first <= count && need <= count - first;
+}
+
+static uint32_t check_clip(const SuAssetPak *p, uint32_t ei, char *msg) {
+    const uint8_t *b = payload(p, ei);
+    const uint64_t size = p->entries[ei].size;
+    SuAssetClipHeader h;
+    SuAssetClipView v;
+    uint32_t i, reserved = 0;
+    size_t k;
+    int ok, skeleton;
+    memset(&h, 0, sizeof h);
+    if (size >= sizeof h) {
+        memcpy(&h, b, sizeof h);
+    }
+    for (i = 0; i < sizeof h.reserved / sizeof h.reserved[0]; i++) {
+        reserved |= h.reserved[i];
+    }
+    ok = reserved == 0u && h.joint_count > 0u && h.joint_count <= SU_ASSET_MAX_JOINTS && h.frame_count > 0u &&
+         h.frame_count <= MAX_CLIP_FRAMES && h.event_count <= MAX_CLIP_FRAMES && h.duration >= 0.0f && isfinite(h.duration) &&
+         (h.frame_count > 1u || h.duration == 0.0f) && h.rotation_count <= SU_ASSET_MAX_JOINTS * MAX_CLIP_FRAMES &&
+         h.translation_count <= SU_ASSET_MAX_JOINTS * MAX_CLIP_FRAMES && h.scale_count <= SU_ASSET_MAX_JOINTS * MAX_CLIP_FRAMES &&
+         clip_size(&h) == size;
+    skeleton = ok ? find_index(p, h.skeleton) : -1;
+    if (skeleton >= 0) {
+        ok = p->entries[skeleton].type == SU_ASSET_SKELETON && p->entries[skeleton].size >= sizeof(SuAssetSkeletonHeader) &&
+             ((const SuAssetSkeletonHeader *)payload(p, (uint32_t)skeleton))->joint_count == h.joint_count;
+    }
+    if (ok) {
+        clip_view(b, &v);
+        for (i = 0; ok && i < h.joint_count; i++) {
+            const SuAssetClipTrack *t = &v.tracks[i];
+            ok = (t->animated & ~(SU_ASSET_CLIP_ROTATES | SU_ASSET_CLIP_MOVES | SU_ASSET_CLIP_SCALES)) == 0u &&
+                 (t->animated == 0u || h.frame_count > 1u) &&
+                 keys_fit(t->rotation, (t->animated & SU_ASSET_CLIP_ROTATES) != 0u, h.frame_count, h.rotation_count) &&
+                 keys_fit(t->translation, (t->animated & SU_ASSET_CLIP_MOVES) != 0u, h.frame_count, h.translation_count) &&
+                 keys_fit(t->scale, (t->animated & SU_ASSET_CLIP_SCALES) != 0u, h.frame_count, h.scale_count);
+        }
+        for (k = 0; ok && k < h.rotation_count; k++) {
+            const int16_t *q = v.rotations + k * 4u;
+            const double l = (double)q[0] * q[0] + (double)q[1] * q[1] + (double)q[2] * q[2] + (double)q[3] * q[3];
+            ok = l > 0.96 * 32767.0 * 32767.0 && l < 1.04 * 32767.0 * 32767.0;
+        }
+        for (k = 0; ok && k < ((size_t)h.translation_count + h.scale_count) * 3u; k++) {
+            ok = isfinite(v.translations[k]);
+        }
+        ok = ok && events_valid(v.events, h.event_count, h.duration);
+    }
+    if (!ok) {
+        msgf(msg, "clip %016llx: invalid", (unsigned long long)p->entries[ei].id);
+        return SU_E_PARSE;
+    }
+    return SU_OK;
+}
+
 uint32_t su_asset_pak_open(const void *bytes, size_t len, uint32_t flags, SuAssetPak **out, char message[256]) {
     SuAssetPak *p;
     const uint8_t *b;
@@ -1100,7 +1355,7 @@ uint32_t su_asset_pak_open(const void *bytes, size_t len, uint32_t flags, SuAsse
         en->size = rd64(e + 24);
         memcpy(en->sha256, e + 32, 32);
         if (en->id == 0u || (i > 0u && en->id <= p->entries[i - 1u].id) || en->type < SU_ASSET_MESH ||
-            en->type > SU_ASSET_HUD_FONT ||
+            en->type > SU_ASSET_CLIP ||
             (en->type_version != 1u &&
              !(en->type == SU_ASSET_MESH && (en->type_version == SU_ASSET_MESH_COLOR_VERSION ||
                                              en->type_version == SU_ASSET_MESH_SKIN_VERSION)) &&
@@ -1145,6 +1400,12 @@ uint32_t su_asset_pak_open(const void *bytes, size_t len, uint32_t flags, SuAsse
             }
             break;
         }
+        case SU_ASSET_SKELETON:
+            st = check_skeleton(p, i, message);
+            break;
+        case SU_ASSET_CLIP:
+            st = check_clip(p, i, message);
+            break;
         default:
             st = check_model(p, i, message);
             break;
@@ -1370,6 +1631,30 @@ uint32_t su_asset_pak_model(const SuAssetPak *pak, uint64_t id, SuAssetModelView
     out->id = id;
     out->header = (const SuAssetModelHeader *)b;
     out->nodes = (const SuAssetModelNode *)(b + sizeof(SuAssetModelHeader));
+    return SU_OK;
+}
+
+uint32_t su_asset_pak_skeleton(const SuAssetPak *pak, uint64_t id, SuAssetSkeletonView *out) {
+    uint32_t i;
+    const uint8_t *b;
+    if (out == NULL || su_asset_pak_find(pak, id, SU_ASSET_SKELETON, &i) != SU_OK) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    b = payload(pak, i);
+    out->id = id;
+    out->header = (const SuAssetSkeletonHeader *)b;
+    out->joints = (const SuAssetJoint *)(b + sizeof *out->header);
+    out->binds = (const SuAssetBind *)(out->joints + out->header->joint_count);
+    return SU_OK;
+}
+
+uint32_t su_asset_pak_clip(const SuAssetPak *pak, uint64_t id, SuAssetClipView *out) {
+    uint32_t i;
+    if (out == NULL || su_asset_pak_find(pak, id, SU_ASSET_CLIP, &i) != SU_OK) {
+        return SU_E_INVALID_ARGUMENT;
+    }
+    clip_view(payload(pak, i), out);
+    out->id = id;
     return SU_OK;
 }
 

@@ -29,6 +29,10 @@ static const char *type_name(uint32_t t) {
         return "material";
     case SU_ASSET_HUD_FONT:
         return "hud_font";
+    case SU_ASSET_SKELETON:
+        return "skeleton";
+    case SU_ASSET_CLIP:
+        return "clip";
     case SU_ASSET_MODEL:
         return "model";
     default:
@@ -107,6 +111,16 @@ static int info(const char *path) {
             SuAssetModelView m;
             (void)su_asset_pak_model(p, e.id, &m);
             printf("  %u nodes, radius %.3f", (unsigned)m.header->node_count, (double)m.header->radius);
+        } else if (e.type == SU_ASSET_SKELETON) {
+            SuAssetSkeletonView s;
+            (void)su_asset_pak_skeleton(p, e.id, &s);
+            printf("  %u joints, %u binds, root joint %u", (unsigned)s.header->joint_count, (unsigned)s.header->bind_count,
+                   (unsigned)s.header->root);
+        } else if (e.type == SU_ASSET_CLIP) {
+            SuAssetClipView c;
+            (void)su_asset_pak_clip(p, e.id, &c);
+            printf("  %.3f s, %u frames, %u events", (double)c.header->duration, (unsigned)c.header->frame_count,
+                   (unsigned)c.header->event_count);
         }
         printf("\n");
     }
@@ -158,11 +172,11 @@ static int cook(int argc, char **argv) {
         return 1;
     }
     printf("cooked %s in %.1f ms: %u meshes (%u submeshes, %llu vertices, %llu triangles), %u textures (%llu bytes), "
-           "%u materials, %u model nodes (%u LOD groups), %u warnings%s%s\n",
+           "%u materials, %u model nodes (%u LOD groups), %u joints, %u clips, %u warnings%s%s\n",
            argv[2], wall_ms() - t0, (unsigned)rep.meshes, (unsigned)rep.submeshes, (unsigned long long)rep.vertices,
            (unsigned long long)rep.triangles, (unsigned)rep.textures, (unsigned long long)rep.texture_bytes,
-           (unsigned)rep.materials, (unsigned)rep.model_nodes, (unsigned)rep.lod_groups, (unsigned)rep.warnings,
-           rep.warnings ? "; first: " : "", rep.first_warning);
+           (unsigned)rep.materials, (unsigned)rep.model_nodes, (unsigned)rep.lod_groups, (unsigned)rep.joints,
+           (unsigned)rep.clips, (unsigned)rep.warnings, rep.warnings ? "; first: " : "", rep.first_warning);
     f = fopen(argv[3], "wb");
     if (f == NULL || fwrite(pak, 1, len, f) != len || fclose(f) != 0) {
         fprintf(stderr, "cannot write %s\n", argv[3]);
