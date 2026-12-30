@@ -477,6 +477,30 @@ static void test_text(void) {
     CHECK(text.bytes == 254u);
 }
 
+static void test_app_events(void) {
+    SuSdlAppEvents a = {0};
+    SDL_Event e = {0};
+    e.type = SDL_EVENT_KEY_DOWN;
+    (void)su_window_sdl3_watch(&a, &e);
+    CHECK(a.suspended == 0u && a.resumed == 0u && a.low_memory == 0u && !a.background && !a.terminating);
+    e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    (void)su_window_sdl3_watch(&a, &e);
+    e.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    (void)su_window_sdl3_watch(&a, &e);
+    CHECK(a.suspended == 1u && a.resumed == 0u && a.background);
+    e.type = SDL_EVENT_WILL_ENTER_FOREGROUND; /* not on the screen yet */
+    (void)su_window_sdl3_watch(&a, &e);
+    CHECK(a.resumed == 0u && a.background);
+    e.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    (void)su_window_sdl3_watch(&a, &e);
+    CHECK(a.suspended == 1u && a.resumed == 1u && !a.background); /* away and back between two polls: both */
+    e.type = SDL_EVENT_LOW_MEMORY;
+    (void)su_window_sdl3_watch(&a, &e);
+    e.type = SDL_EVENT_TERMINATING;
+    (void)su_window_sdl3_watch(&a, &e);
+    CHECK(a.low_memory == 1u && a.terminating);
+}
+
 static void test_missing_backend(void) {
     SuWindowDesc desc = {0};
     SuWindow *w = NULL;
@@ -503,6 +527,7 @@ int main(void) {
     test_pads();
     test_record_identity();
     test_text();
+    test_app_events();
     test_missing_backend();
     printf("test_window_events: %ld checks, %ld failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

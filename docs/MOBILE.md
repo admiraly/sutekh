@@ -1,7 +1,7 @@
 # Mobile: building and shipping a game for Android
 
 One program runs on Windows, Linux and Android. `examples/mobile` is a complete small one: a third-person arena with
-animated figures, a thumb stick, skill buttons, saved progress and an HTTPS request, in one C file and without Java of its
+animated figures, a thumb stick, skill buttons, saved progress and an optional HTTPS request, in one C file and without Java of its
 own. This page says how to build and package it, and what a game has to do differently on a phone.
 
 iOS is not supported yet.
@@ -83,6 +83,7 @@ su_window_sample_input(window, &input);
 su_touch_update(&touch, &screen, ui, ui_count, &input, 0);
 ```
 
+- **Full screen.** Open the window with `SU_WINDOW_FULLSCREEN`, or Android's status and navigation bars lie over the game.
 - **Background.** `suspended` is reported once; the next `su_window_poll` sleeps until the app is back. Save then, not at the
   end of the program: most of the time there is none. After the return, do not simulate the time that passed as one step.
 - **The surface** disappears in the background. `su_window_follow` releases it and attaches the new one; textures and meshes
@@ -106,6 +107,9 @@ A phone that is asked for too much gets hot and then slow, minutes later. In thi
 2. `su_app_pace(&pacer, 30)` or 60: an even frame rate that the device can hold, not the highest one.
 3. `su_render_set_scale(renderer, 0.75f)`: the scene in fewer pixels; the HUD stays sharp.
 4. ASTC textures (next section).
+
+To decide between them at run time, look for frames that come late, not at `SuRenderStats.gpu_ms` alone: a phone lowers the
+clock of its GPU until a frame just fits, so an easy scene can report nearly the whole frame time.
 
 `su_app_device` reports the memory, the temperature state and the kind of network, to choose defaults and to react.
 

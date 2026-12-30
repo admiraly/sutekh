@@ -15,6 +15,9 @@
  * The models come from make_models.py and asset_cook. Without them (a build without the glTF importer) the figures are
  * simple shapes.
  *
+ * A packaged file notice.txt that holds an https:// address makes the game ask there for one line of text and show it
+ * under the score (sutekh/http.h). There is none by default, and then nothing is asked.
+ *
  * Android: tools/android_package.py makes the installable package (docs/MOBILE.md). */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
@@ -27,6 +30,7 @@
 #include "sutekh/app.h"
 #include "sutekh/audio.h"
 #include "sutekh/clock.h"
+#include "sutekh/http.h"
 #include "sutekh/input.h"
 #include "sutekh/render.h"
 #include "sutekh/touch.h"
@@ -126,7 +130,9 @@ static struct {
     SuHudVertex hud_vertices[HUD_VERTICES];
     uint32_t paused, buzz;
     float render_scale, frame_ms;
-    uint32_t slow_frames, quick_frames;
+    uint32_t slow_frames, quick_frames, patience;
+    SuHttp *http;
+    char notice[64];
 } g;
 
 /* ---------- the game: 60 ticks per second, no clock, no input device ---------- */
@@ -615,6 +621,9 @@ static void draw_hud(SuHud *h, const SuTouchScreen *screen, float px, float unit
     snprintf(line, sizeof line, "%.1f ms  scale %.2f  heat %u  battery %d%%", (double)g.frame_ms, (double)g.render_scale,
              g.device.thermal, g.device.battery_percent);
     to_the_left(h, right - 12 * unit, top + 30 * unit, unit, 0xC0FFFFFFu, line);
+    if (g.notice[0] != '\0') {
+        (void)su_hud_text(h, left + 14 * unit, top + 54 * unit, unit, 0xC0FFFFFFu, g.notice);
+    }
     if (g.paused || s->health <= 0.0f) {
         su_hud_rect(h, 0, 0, h->width, h->height, 0x90000000u);
         centered(h, middle, h->height * 0.38f, unit * 5.0f, 0xFFFFFFFFu, g.paused ? "PAUSED" : "DEFEATED");
@@ -871,19 +880,22 @@ static void setup_audio(int device) {
     }
 }
 
-/* Lowers the scene's resolution when frames take too long, and raises it again when there is room for a while. Judged by
- * the GPU's time: the time between frames is the display's rhythm. */
+/* Lowers the scene's resolution when frames come late because of the GPU, or the phone is hot, and tries a higher one
+ * after a good while, later each time it did not last. The GPU's time alone says little: a phone lowers the GPU's clock
+ * until a frame just fits, so an easy scene can seem to fill the whole frame. */
 static void keep_pace(float budget_ms) {
+    const int late = g.frame_ms > budget_ms * 1.1f;
     SuRenderStats st;
     memset(&st, 0, sizeof st);
     if (su_render_stats(g.renderer, &st) != SU_OK) {
         return;
     }
-    g.slow_frames = st.gpu_ms > budget_ms * 0.9f || g.device.thermal >= 2u ? g.slow_frames + 1u : 0u;
-    g.quick_frames = st.gpu_ms < budget_ms * 0.5f && g.device.thermal == 0u ? g.quick_frames + 1u : 0u;
+    g.slow_frames = (late && st.gpu_ms > budget_ms * 0.8f) || g.device.thermal >= 2u ? g.slow_frames + 1u : 0u;
+    g.quick_frames = !late && g.device.thermal == 0u ? g.quick_frames + 1u : 0u;
     if (g.slow_frames > 45u && g.render_scale > 0.5f) {
         g.render_scale -= 0.125f;
-    } else if (g.quick_frames > 600u && g.render_scale < 1.0f) {
+        g.patience = g.patience < 18000u ? g.patience * 2u : 36000u;
+    } else if (g.quick_frames > g.patience && g.render_scale < 1.0f) {
         g.render_scale += 0.125f;
     } else {
         return;
@@ -891,6 +903,46 @@ static void keep_pace(float budget_ms) {
     g.slow_frames = g.quick_frames = 0u;
     (void)su_render_set_scale(g.renderer, g.render_scale);
     su_app_log(g.app, SU_APP_LOG_INFO, "render scale %.3f (GPU %.1f ms)", (double)g.render_scale, (double)st.gpu_ms);
+}
+
+/* The line of text from the address in notice.txt. */
+static void ask_for_notice(void) {
+    SuAppAsset file;
+    SuHttpRequest r = {0};
+    char url[256], message[256];
+    size_t n;
+    uint64_t id;
+    if (su_app_asset_open(g.app, "notice.txt", &file) != SU_OK) {
+        return;
+    }
+    n = file.len < sizeof url - 1u ? file.len : sizeof url - 1u;
+    memcpy(url, file.bytes, n);
+    url[n] = '\0';
+    url[strcspn(url, " \r\n")] = '\0';
+    su_app_asset_close(&file);
+    r.struct_size = sizeof r;
+    r.url = url;
+    r.max_response = 65536;
+    if (su_http_create(&g.http, message) != SU_OK) {
+        su_app_log(g.app, SU_APP_LOG_WARN, "no HTTPS: %s", message);
+    } else if (su_http_start(g.http, &r, &id) != SU_OK) {
+        su_app_log(g.app, SU_APP_LOG_WARN, "notice.txt does not hold a usable address");
+    }
+}
+
+static void take_notice(void) {
+    SuHttpResult r;
+    size_t i;
+    while (g.http != NULL && su_http_poll(g.http, &r)) {
+        su_app_log(g.app, SU_APP_LOG_INFO, "notice: %s, HTTP %u, %zu bytes of %s %s", su_status_name(r.status), r.http_status, r.body_len,
+                   r.content_type, r.message);
+        if (r.status == SU_OK && r.http_status == 200u) {
+            for (i = 0; i < sizeof g.notice - 1u && i < r.body_len && r.body[i] >= 32u && r.body[i] < 127u; i++) {
+                g.notice[i] = (char)r.body[i];
+            }
+        }
+        su_http_result_free(&r);
+    }
 }
 
 static int run_window(void) {
@@ -906,6 +958,9 @@ static int run_window(void) {
     uint32_t st;
     wd.struct_size = sizeof wd;
     wd.flags = SU_WINDOW_RESIZABLE | SU_WINDOW_LANDSCAPE;
+#if defined(__ANDROID__)
+    wd.flags |= SU_WINDOW_FULLSCREEN; /* no system bars over the game */
+#endif
     wd.title = "Sutekh mobile demo";
     wd.width = 1280;
     wd.height = 590;
@@ -982,7 +1037,7 @@ static int run_window(void) {
         mouse_as_finger(&g.input);
         (void)su_touch_update(&g.touch, &screen, NULL, 0, &g.input, 0);
         ticks = before != 0u ? su_host_clock_advance(&clock, now - before, NULL) : 0u;
-        if (before != 0u) {
+        if (before != 0u && !g.paused) {
             g.frame_ms += ((float)(now - before) / 1e6f - g.frame_ms) * 0.05f;
         }
         before = now;
@@ -1001,7 +1056,10 @@ static int run_window(void) {
             break;
         }
         frames++;
-        keep_pace(1000.0f / 60.0f);
+        take_notice();
+        if (!g.paused) {
+            keep_pace(1000.0f / (g.device.power_save ? 30.0f : 60.0f));
+        }
         if (g.device.power_save || g.paused) {
             su_app_pace(&pacer, 30.0);
         }
@@ -1156,6 +1214,7 @@ SU_APP_MAIN(argc, argv) {
         return 1;
     }
     g.render_scale = 1.0f;
+    g.patience = 600u;
     (void)su_app_device(g.app, &g.device);
     su_app_log(g.app, SU_APP_LOG_INFO, "%s, %s, %s, %u CPUs, %llu MiB, battery %d%%, heat %u, network %u", g.device.model, g.device.os,
                g.device.locale, g.device.cpu_count, (unsigned long long)(g.device.memory_total >> 20), g.device.battery_percent,
@@ -1170,8 +1229,10 @@ SU_APP_MAIN(argc, argv) {
     } else {
         load_progress();
         setup_audio(1);
+        ask_for_notice();
         code = run_window();
     }
+    su_http_destroy(g.http);
     su_audio_device_close(g.audio);
     su_audio_mixer_destroy(g.mixer);
     su_audio_clip_free(g.hit);

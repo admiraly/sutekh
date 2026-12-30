@@ -38,6 +38,17 @@ typedef struct SuSdlTranslate {
 uint32_t su_window_sdl3_translate(SuSdlTranslate *t, const SDL_Event *e, uint64_t now_ns, SuInputEvent *out,
                                   uint32_t *slot);
 
+/* What the system said about the app since the last poll. SDL never queues these events: it only calls event watchers
+ * with them, on Android on the thread that pumps events, which is the window's (SDL_SendAppEvent). */
+typedef struct SuSdlAppEvents {
+    uint32_t suspended, resumed, low_memory;
+    int background;  /* between leaving the screen and coming back */
+    int terminating;
+} SuSdlAppEvents;
+
+/* The SDL_EventFilter that su_window adds as a watcher; userdata: SuSdlAppEvents. */
+bool SDLCALL su_window_sdl3_watch(void *userdata, SDL_Event *e);
+
 /* Append committed text from the active window and text-entry session. */
 void su_window_sdl3_collect_text(SuInputText *out, const SDL_Event *e, SDL_WindowID id, Uint64 start_ns);
 

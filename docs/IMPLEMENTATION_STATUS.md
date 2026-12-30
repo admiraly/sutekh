@@ -14,9 +14,15 @@ Checked on Windows 11 (llvm-mingw Clang, Intel Arc Graphics): 218 tests, none fa
 errors and 0 warnings; the demo for 120 frames under the layer, no messages. Both Android builds complete, and
 `tests/tools/test_android_package.py` makes and inspects an APK and an AAB with them.
 
-Not run: the app on an Android device or emulator, so touch, life cycle, storage, HTTPS and native ASTC sampling there are
-built but unproven; Linux and macOS builds of these changes; sanitizer builds; the determinism matrix across compilers;
-frame time and heat on a phone. Not implemented: iOS, store billing, push messages, HTTPS on Linux.
+On a phone (Android 16, Mali-G610): the demo installs, starts in about 2 seconds, takes touch input, opens the sound device
+and holds 60 frames per second in its small scene; the determinism matrix gives the x86-64 results
+([DETERMINISM_MATRIX.md](DETERMINISM_MATRIX.md) section 1). That run found that SDL reports the app life cycle only to event
+watchers, so `suspended`, `resumed` and `low_memory` were never set; `su_window` now adds one, checked with the running SDL on
+Windows (`window_win32`).
+
+Not run: the corrected life cycle, storage across restarts and HTTPS on a phone; GPUs other than Mali; Linux and macOS builds
+of these changes; sanitizer builds; frame time and heat over a long session. Not implemented: iOS, store billing, push
+messages, HTTPS on Linux.
 
 ## 64-bit lanes in a cross-table target set — 27 October 2026 (issue 182)
 

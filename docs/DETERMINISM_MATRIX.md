@@ -66,6 +66,12 @@ bit-identical committed state at every tick: columns, entity table, event log an
   - Clang with UBSan.
 
   Results are in section 3.
+- **Observed locally on ARM64** (30 December 2026; no CI leg yet, so it is evidence and not part of the qualified set):
+  Android 16 on a MediaTek MT6886 phone, NDK r30 Clang 21.0.0 Release, VM tiers (there is no native backend for ARM64).
+  `det_matrix` with `reference`, `planned` and `mixed`, and `det_matrix_dll` with `planned`, at full length: each equal to
+  all 218 lines of `expected_digests.txt` and the 13 placements of `expected_tiers.txt`. The ten replays the phone wrote are
+  byte-identical to those of a Windows x86-64 Clang build, and each side plays the other's with every digest matching.
+  `test_det_regress`: 108 known answers, 0 mismatches.
 - **CI (GitHub-hosted, section 3).** The compilers are pinned by `tests/determinism/ci_compilers.txt`: a runner image
   with another compiler stops the leg at configure time, and the list changes only deliberately.
   - Linux GCC 15.2 and Clang 21.1 Release with the native tier.
@@ -79,7 +85,7 @@ bit-identical committed state at every tick: columns, entity table, event log an
 
 **Not claimed.**
 
-- **Platforms:** other architectures (ARM64), 32-bit targets, big-endian hosts (several serializers assume
+- **Platforms:** ARM64 beyond the one observation above, other architectures, 32-bit targets, big-endian hosts (several serializers assume
   little-endian), macOS, and compilers or versions outside the list.
 - **Native tier:** on MSVC `cl` (the AsmJit backend is built with clang on Windows; `cl` builds use the VM tiers),
   and for the systems named above as refused.

@@ -71,6 +71,8 @@
     X(bool, SDL_SetClipboardText, (const char *text))                                                     \
     X(void, SDL_free, (void *mem))                                                                        \
     X(bool, SDL_PollEvent, (SDL_Event * event))                                                              \
+    X(bool, SDL_AddEventWatch, (SDL_EventFilter filter, void *userdata))                                     \
+    X(void, SDL_RemoveEventWatch, (SDL_EventFilter filter, void *userdata))                                  \
     X(SDL_Gamepad *, SDL_OpenGamepad, (SDL_JoystickID instance_id))                                          \
     X(void, SDL_CloseGamepad, (SDL_Gamepad * gamepad))                                                       \
     X(bool, SDL_RumbleGamepad, (SDL_Gamepad * gamepad, Uint16 low, Uint16 high, Uint32 duration_ms))         \
@@ -504,7 +506,8 @@ struct SuWindow {
     int cursor_hidden;
     int confined;
     int close;
-    int background;           /* between leaving the screen and coming back (Android) */
+    SuSdlAppEvents app;
+    int watching;             /* su_window_sdl3_watch is added */
     bool text_input;
     Uint64 text_start_ns;
     SDL_WindowID window_id;
@@ -533,6 +536,9 @@ static uint32_t fail(SuWindow *w, char *msg, const char *fmt, const char *detail
         snprintf(msg, 256, fmt, detail != NULL ? detail : "");
     }
     if (g_sdl.lib != NULL) {
+        if (w != NULL && w->watching) {
+            g_sdl.SDL_RemoveEventWatch(su_window_sdl3_watch, &w->app);
+        }
         if (w != NULL && w->win != NULL) {
             g_sdl.SDL_DestroyWindow(w->win);
         }
@@ -629,6 +635,10 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     }
     if ((d->flags & SU_WINDOW_FULLSCREEN) != 0u) {
         wf |= SDL_WINDOW_FULLSCREEN;
+    }
+    w->watching = g_sdl.SDL_AddEventWatch(su_window_sdl3_watch, &w->app) ? 1 : 0;
+    if (!w->watching) {
+        return fail(w, msg, "SDL could not add an event watcher: %s", g_sdl.SDL_GetError());
     }
     w->win = g_sdl.SDL_CreateWindow(d->title != NULL ? d->title : "Sutekh", (int)d->width, (int)d->height, wf);
     if (w->win == NULL) {
@@ -734,6 +744,7 @@ void su_window_destroy(SuWindow *w) {
         ANativeWindow_release(w->surface);
     }
 #endif
+    g_sdl.SDL_RemoveEventWatch(su_window_sdl3_watch, &w->app);
     g_sdl.SDL_DestroyWindow(w->win);
     g_sdl.SDL_QuitSubSystem(OUR_SUBSYSTEMS(w));
     restore_hints();
@@ -770,6 +781,30 @@ static void on_pad_slot(SuWindow *w, const SDL_Event *e, uint32_t slot, SuInputE
     }
 }
 
+bool SDLCALL su_window_sdl3_watch(void *userdata, SDL_Event *e) {
+    SuSdlAppEvents *a = userdata;
+    switch (e->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+        a->suspended = 1u;
+        a->background = 1;
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        a->resumed = 1u;
+        a->background = 0;
+        break;
+    case SDL_EVENT_LOW_MEMORY:
+        a->low_memory = 1u;
+        break;
+    case SDL_EVENT_TERMINATING:
+        a->terminating = 1;
+        break;
+    default:
+        break;
+    }
+    return true; /* ignored for watchers */
+}
+
 void su_window_sdl3_collect_text(SuInputText *out, const SDL_Event *e, SDL_WindowID id, Uint64 start_ns) {
     if (e->type == SDL_EVENT_TEXT_INPUT && e->text.windowID == id && e->text.timestamp >= start_ns) {
         su_input_text_append(out, e->text.text);
@@ -788,7 +823,7 @@ static void follow_surface(SuWindow *w, int left, SuWindowEvents *out) {
         w->surface = NULL;
         out->surface_lost = 1;
     }
-    if (w->surface == NULL && now != NULL && !w->background) {
+    if (w->surface == NULL && now != NULL && !w->app.background) {
         ANativeWindow_acquire(now);
         w->surface = now;
         out->surface_ready = 1;
@@ -819,22 +854,8 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
         uint32_t k;
         uint32_t m;
         n++;
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || e.type == SDL_EVENT_TERMINATING) {
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             w->close = 1;
-            continue;
-        }
-        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
-            out->suspended = 1;
-            w->background = 1;
-            continue;
-        }
-        if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-            out->resumed = 1;
-            w->background = 0;
-            continue;
-        }
-        if (e.type == SDL_EVENT_LOW_MEMORY) {
-            out->low_memory = 1;
             continue;
         }
         if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK && !e.key.repeat) {
@@ -867,6 +888,13 @@ uint32_t su_window_poll(SuWindow *w, SuWindowEvents *out) {
                 (void)su_input_state_apply(&w->st, &ev[k]);
             }
         }
+    }
+    out->suspended = w->app.suspended; /* su_window_sdl3_watch, called by SDL_PollEvent above */
+    out->resumed = w->app.resumed;
+    out->low_memory = w->app.low_memory;
+    w->app.suspended = w->app.resumed = w->app.low_memory = 0u;
+    if (w->app.terminating) {
+        w->close = 1;
     }
 #if defined(__ANDROID__)
     follow_surface(w, out->suspended != 0u, out);

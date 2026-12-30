@@ -65,7 +65,9 @@ extern "C" {
 typedef struct SuWindow SuWindow;
 
 #define SU_WINDOW_RESIZABLE 0x1u    /* the user can resize the window */
-#define SU_WINDOW_FULLSCREEN 0x2u   /* borderless fullscreen on the current display (a Steam Deck session) */
+#define SU_WINDOW_FULLSCREEN 0x2u   /* borderless fullscreen on the current display (a Steam Deck session). Android:
+                                     * without the status and navigation bars; a swipe from the edge shows them for a
+                                     * moment. Games want this, or the bars lie over the picture */
 #define SU_WINDOW_NO_GAMEPADS 0x4u  /* do not start SDL's gamepad subsystem (SU_INPUT_FLAG_NO_XINPUT is then set) */
 /* API 4, phones and tablets: hold the screen this way, whichever of the two sides is up; neither or both: any way. The
  * app's manifest should say the same, or the picture turns once at the start. Ignored on desktops. */
