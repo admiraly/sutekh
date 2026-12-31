@@ -1,16 +1,21 @@
-/* Linux window backend of sutekh/window.h: SDL 3, opened at run time with dlopen (no link-time dependency), for
- * the window, its Wayland or X11 handles, and keyboard, mouse and gamepad events, which are translated into the
+/* SDL3 window backend of sutekh/window.h, opened at run time for the window, native handles, and
+ * keyboard, mouse and gamepad events, which are translated into the
  * portable input events of sutekh/input.h. Built against the pinned SDL 3.2 headers
  * (tools/bootstrap_sdl3_headers.py); every entry point used exists in SDL 3.2.0, and its signature is checked at
  * compile time against those headers. */
 /* SPDX-FileCopyrightText: 2026 admiraly */
 /* SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 */
-#if !defined(_WIN32)
-
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <dlfcn.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +81,11 @@ SDL_FNS(X)
 #undef X
 
 typedef struct SdlFns {
+#if defined(_WIN32)
+    HMODULE lib;
+#else
     void *lib;
+#endif
 #define X(ret, name, args) PFN_##name name;
     SDL_FNS(X)
 #undef X
@@ -98,7 +107,15 @@ static SavedHint g_hints[2];
 static void set_hint(uint32_t i, const char *name, const char *value) {
     const char *prev = g_sdl.SDL_GetHint(name);
     g_hints[i].name = name;
-    g_hints[i].value = prev != NULL ? strdup(prev) : NULL;
+    if (prev != NULL) {
+        size_t bytes = strlen(prev) + 1;
+        g_hints[i].value = malloc(bytes);
+        if (g_hints[i].value == NULL) {
+            g_hints[i].name = NULL;
+            return; /* leave the existing hint untouched */
+        }
+        memcpy(g_hints[i].value, prev, bytes);
+    }
     (void)g_sdl.SDL_SetHint(name, value);
 }
 
@@ -119,12 +136,32 @@ static void restore_hints(void) {
     }
 }
 
+static void unload_sdl(void) {
+#if defined(_WIN32)
+    FreeLibrary(g_sdl.lib);
+#else
+    dlclose(g_sdl.lib);
+#endif
+    memset(&g_sdl, 0, sizeof g_sdl);
+}
+
 static int load_sdl(char *msg) {
     const char *name = getenv("SUTEKH_SDL3_LIBRARY");
     int v;
     if (g_sdl.lib != NULL) {
         return 1;
     }
+#if defined(_WIN32)
+    if (name == NULL || name[0] == '\0') {
+        name = "SDL3.dll";
+    }
+    g_sdl.lib = LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (g_sdl.lib == NULL) {
+        snprintf(msg, 256, "could not load %.160s (Windows error %lu)", name, (unsigned long)GetLastError());
+        return 0;
+    }
+#define SDL_RESOLVE(fname) g_sdl.fname = (PFN_##fname)(void (*)(void))GetProcAddress(g_sdl.lib, #fname)
+#else
     if (name == NULL || name[0] == '\0') {
         name = "libSDL3.so.0";
     }
@@ -135,23 +172,23 @@ static int load_sdl(char *msg) {
                  "SUTEKH_SDL3_LIBRARY): %s", why != NULL ? why : name);
         return 0;
     }
-#define X(ret, fname, args)                                       \
-    *(void **)&g_sdl.fname = dlsym(g_sdl.lib, #fname);            \
-    if (g_sdl.fname == NULL) {                                    \
-        const char *why = dlerror();                              \
-        snprintf(msg, 256, "%s has no entry point %s: %s", name, #fname, why != NULL ? why : ""); \
-        dlclose(g_sdl.lib);                                       \
-        memset(&g_sdl, 0, sizeof g_sdl);                          \
-        return 0;                                                 \
+#define SDL_RESOLVE(fname) *(void **)&g_sdl.fname = dlsym(g_sdl.lib, #fname)
+#endif
+#define X(ret, fname, args)                                                \
+    SDL_RESOLVE(fname);                                                   \
+    if (g_sdl.fname == NULL) {                                             \
+        snprintf(msg, 256, "%.160s has no entry point %s", name, #fname);   \
+        unload_sdl();                                                     \
+        return 0;                                                         \
     }
     SDL_FNS(X)
 #undef X
+#undef SDL_RESOLVE
     v = g_sdl.SDL_GetVersion();
     if (v < SDL_VERSIONNUM(3, 2, 0)) {
         snprintf(msg, 256, "%s is SDL %d.%d.%d; 3.2.0 or later is required", name, SDL_VERSIONNUM_MAJOR(v),
                  SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
-        dlclose(g_sdl.lib);
-        memset(&g_sdl, 0, sizeof g_sdl);
+        unload_sdl();
         return 0;
     }
     return 1;
@@ -398,6 +435,7 @@ struct SuWindow {
     uint32_t window_system;
     void *display;
     void *surface;
+    void *hwnd;
     uint64_t xid;
     int gamepads;
     int relative;
@@ -460,10 +498,17 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     if (!load_sdl(msg)) {
         return SU_E_UNSUPPORTED_METHOD;
     }
+#if defined(_WIN32)
+    set_hint(0, SDL_HINT_VIDEO_DRIVER, "windows");
+#else
     /* Wayland, else X11 (XWayland included); never a console or dummy driver. SDL_VIDEO_DRIVER still wins. */
     set_hint(0, SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+#endif
     set_hint(1, SDL_HINT_APP_NAME, d->title != NULL ? d->title : "Sutekh");
     if (!g_sdl.SDL_Init(SDL_INIT_VIDEO)) {
+#if defined(_WIN32)
+        snprintf(msg, 256, "SDL could not start its Windows video subsystem: %s", g_sdl.SDL_GetError());
+#else
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         const char *err = g_sdl.SDL_GetError();
@@ -480,6 +525,7 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
         } else {
             snprintf(msg, 256, "SDL could not start its video subsystem: %s", detail);
         }
+#endif
         restore_hints();
         return SU_E_UNSUPPORTED_METHOD; /* SDL_Init failed: nothing to shut down */
     }
@@ -510,6 +556,15 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     drv = g_sdl.SDL_GetCurrentVideoDriver();
     snprintf(w->driver, sizeof w->driver, "%s", drv != NULL ? drv : "");
     props = g_sdl.SDL_GetWindowProperties(w->win);
+#if defined(_WIN32)
+    if (strcmp(w->driver, "windows") != 0) {
+        return fail(w, msg, "SDL chose the video driver \"%s\"; Windows presentation needs the windows driver", w->driver);
+    }
+    w->hwnd = g_sdl.SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (w->hwnd == NULL) {
+        return fail(w, msg, "SDL reported no HWND for the window%s", NULL);
+    }
+#else
     if (strcmp(w->driver, "wayland") == 0) {
         w->window_system = SU_RENDER_WINDOW_WAYLAND;
         w->display = g_sdl.SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
@@ -527,6 +582,7 @@ uint32_t su_window_create(const SuWindowDesc *d, SuWindow **out, char message[25
     } else {
         return fail(w, msg, "SDL chose the video driver \"%s\"; only wayland and x11 can present", w->driver);
     }
+#endif
     {
         SDL_WindowFlags init_flags = g_sdl.SDL_GetWindowFlags(w->win);
         w->st.focused = (init_flags & SDL_WINDOW_INPUT_FOCUS) != 0u ? 1u : 0u;
@@ -589,7 +645,7 @@ uint32_t su_window_render_desc(const SuWindow *w, SuRenderDesc *d) {
     if (w == NULL || d == NULL || d->struct_size != sizeof *d) {
         return SU_E_INVALID_ARGUMENT;
     }
-    d->hwnd = NULL;
+    d->hwnd = w->hwnd;
     d->window_system = w->window_system;
     d->window_display = w->display;
     d->window_surface = w->window_system == SU_RENDER_WINDOW_WAYLAND ? w->surface : NULL;
@@ -847,5 +903,3 @@ uint32_t su_window_info(const SuWindow *w, SuWindowInfo *out) {
     out->pixel_density = g_sdl.SDL_GetWindowPixelDensity(w->win);
     return SU_OK;
 }
-
-#endif /* !_WIN32 */

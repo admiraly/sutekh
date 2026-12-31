@@ -150,3 +150,18 @@ parser would remove the offline step but add a parser and rasterizer to the ship
 See [Scalable HUD fonts](HUD_FONTS.md) for the cooking and upload path.
 
 Sources: [SOURCE_NOTES.md](SOURCE_NOTES.md).
+
+
+### Windows SDL3 window consumer
+
+With pinned SDL3 headers, `SUTEKH_WINDOW=ON` builds the same `su_window` API
+on Windows. It loads `SDL3.dll` at runtime from the application directory or
+the Windows DLL search directories. Set `SUTEKH_SDL3_LIBRARY` to an absolute
+path to override it. Put the redistributable DLL next to the application for a
+standalone build. The window descriptor supplies the HWND to the existing
+Vulkan Win32 surface path. The raw Win32 input API and WASAPI audio remain
+independent entry points.
+
+Run `ctest --test-dir build -R 'window_(events|win32)'` for synthetic input
+translation and the Win32 HWND smoke test. The latter requires the SDL3 runtime
+and an interactive Windows desktop.
