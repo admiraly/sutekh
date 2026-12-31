@@ -33,9 +33,11 @@ SHADERS = ["mesh.vert", "mesh.frag", "line.vert", "line.frag", "pbr.vert", "pbr.
            "env_prefilter.frag", "fx_layer.vert", "fx_mesh.vert", "haze.frag",
            "flame.vert", "flame.frag", "particles.comp", "distortion.frag", "distortion_resolve.frag",
            "sprite_2d.vert", "sprite_2d.frag",
-           "pbr_color.vert", "pbr_color.frag", "toon.vert", "toon_color.vert", "toon.frag"]
+           "pbr_color.vert", "pbr_color.frag", "toon.vert", "toon_color.vert", "toon.frag",
+           "lit2d_ground.frag", "lit2d_copy.frag", "lit2d_sprite.vert", "lit2d_sprite.frag", "lit2d_field.comp",
+           "lit2d_gi.comp", "lit2d_light.comp", "lit2d_composite.frag"]
 # Shared sources pulled in with #include (GL_GOOGLE_include_directive); their hashes are recorded too.
-INCLUDES = ["frame.glsl", "fx_layers.glsl", "point_lights.glsl"]
+INCLUDES = ["frame.glsl", "fx_layers.glsl", "point_lights.glsl", "lit2d.glsl"]
 
 
 def symbol(name):

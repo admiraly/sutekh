@@ -144,6 +144,7 @@
     X(vkCmdCopyBuffer)                 \
     X(vkCmdCopyBufferToImage)          \
     X(vkCmdBlitImage)                  \
+    X(vkCmdClearColorImage)            \
     X(vkCmdCopyImage)                  \
     X(vkFreeCommandBuffers)            \
     X(vkCmdPipelineBarrier)            \
@@ -494,6 +495,8 @@ typedef struct DrawItem {
     DrawInstance inst;
 } DrawItem;
 
+typedef struct SuLit2d SuLit2d;
+
 struct SuRenderer {
     VkFns f;
     Validation validation;
@@ -564,6 +567,7 @@ struct SuRenderer {
     VkPipelineLayout sprite_layout;
     VkPipeline sprite_pipe[3][2];
     SpriteOrder *sprite_order;
+    struct SuLit2d *lit2d;              /* su_render_lit2d.c; NULL until first used */
     VkSampler samplers[9];              /* linear, mipmapped, by wrap S * 3 + wrap T */
     VkSampler nearest;
     VkDescriptorSet post_set;
@@ -701,6 +705,14 @@ int su_rvk_find_memory(SuRenderer *r, uint32_t bits, VkMemoryPropertyFlags want,
 int su_rvk_make_buffer(SuRenderer *r, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, Buffer *b);
 void su_rvk_free_buffer(SuRenderer *r, Buffer *b);
 double su_rvk_now_ms(void);
+
+/* su_render_lit2d.c */
+int su_rvk_lit2d_supported(SuRenderer *r);
+int su_rvk_lit2d_valid(const SuRenderFrameDesc *f);
+int su_rvk_lit2d_prepare(SuRenderer *r, Frame *fr, uint32_t slot, const SuRenderFrameDesc *f);
+void su_rvk_lit2d_record(SuRenderer *r, Frame *fr, uint32_t slot, VkCommandBuffer cmd, const SuRenderFrameDesc *f);
+void su_rvk_lit2d_draw(SuRenderer *r, uint32_t slot, VkCommandBuffer cmd);
+void su_rvk_lit2d_shutdown(SuRenderer *r);
 
 /* su_render_res.c */
 uint32_t su_rvk_res_init(SuRenderer *r, uint32_t cap);

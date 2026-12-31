@@ -999,6 +999,11 @@ typedef struct SuRenderPointLight {
  * A LINEAR-filtered atlas should leave gutters around adjacent cells to prevent bleeding. */
 #define SU_RENDER_2D_FLIP_X 1u
 #define SU_RENDER_2D_FLIP_Y 2u
+/* Only with SuRenderFrameDesc.lit_2d: UNLIT shows a sprite at its own brightness (build previews, markers); MATERIAL
+ * is SU_LIT2D_MAT_*; RELIEF is the height of the sprite's surface in 1/32 tile, 0..255, above offset.z. */
+#define SU_RENDER_2D_UNLIT 4u
+#define SU_RENDER_2D_MATERIAL(m) (((uint32_t)(m) & 15u) << 4)
+#define SU_RENDER_2D_RELIEF(h) (((uint32_t)(h) & 255u) << 8)
 #define SU_RENDER_2D_NEAREST 0u
 #define SU_RENDER_2D_LINEAR 1u
 #define SU_RENDER_2D_STRAIGHT 0u
@@ -1032,6 +1037,92 @@ typedef struct SuRender2dBatch {
     uint32_t flags;                    /* optional SU_RENDER_2D_DEPTH_TEST */
     uint32_t reserved;                 /* zero */
 } SuRender2dBatch;
+
+/* ---- lit 2D pipeline (API 15) ----
+ *
+ * With SuRenderFrameDesc.lit_2d set, the frame's 2D sprites are not blended straight into the scene. They write albedo,
+ * normals, heights and emission into surface buffers on top of a procedural ground, and are then lit: every emissive
+ * pixel lights its surroundings with area shadows (radiance cascades), lamps, cones and the sun cast shadows from the
+ * height field, and fog, water, weather and colour grading follow. The result enters the HDR scene, so bloom,
+ * tonemapping and the HUD are unchanged. Units are tiles with x right and y DOWN; sprites keep their y-up offsets.
+ *
+ * All sprites use the three atlases below (batch textures and filters are ignored): STRAIGHT and PREMULTIPLIED batches
+ * read albedo (straight alpha) and normal, ADDITIVE batches read emissive. The normal atlas is linear: rg = normal.xy
+ * (x right, y down) * 0.5 + 0.5, b = relative height, a = gloss.
+ *
+ * Needs a graphics queue with compute and 19 storage images per stage; ask su_render_lit2d_supported. */
+#define SU_LIT2D_MAT_GROUND 0u
+#define SU_LIT2D_MAT_METAL 1u
+#define SU_LIT2D_MAT_ROCK 2u
+#define SU_LIT2D_MAT_WATER 3u
+#define SU_LIT2D_MAT_CREATURE 4u
+#define SU_LIT2D_MAT_CRYSTAL 5u
+
+#define SU_LIT2D_GROUND_NONE 0
+#define SU_LIT2D_GROUND_SCAR 1
+#define SU_LIT2D_GROUND_FROST 2
+#define SU_LIT2D_GROUND_INFERNO 3
+#define SU_LIT2D_GROUND_TIDES 4
+#define SU_LIT2D_GROUND_SHROUD 5
+#define SU_LIT2D_GROUND_MOON 6
+#define SU_LIT2D_GROUND_EDEN 7
+
+#define SU_LIT2D_WEATHER_NONE 0
+#define SU_LIT2D_WEATHER_SNOW 1
+#define SU_LIT2D_WEATHER_EMBERS 2
+#define SU_LIT2D_WEATHER_RAIN 3
+#define SU_LIT2D_WEATHER_SPORES 4
+#define SU_LIT2D_WEATHER_DUST 5
+
+#define SU_LIT2D_MAX_LIGHTS 256u
+#define SU_LIT2D_MAX_CELLS 65536u
+#define SU_LIT2D_MAX_COORD 1.0e6f      /* largest |view_min|; tiles are float positions */
+
+/* One cell per tile: terrain (0 ground, 1 rock), elevation, water depth, gas 0..3, marks 0..3, resource stain. */
+#define SU_LIT2D_CELL(terrain, elevation, water, gas, marks, stain)                                          \
+    (((uint32_t)(terrain) & 15u) | (((uint32_t)(elevation) & 15u) << 4) | (((uint32_t)(water) & 15u) << 8) | \
+     (((uint32_t)(gas) & 3u) << 12) | (((uint32_t)(marks) & 3u) << 14) | (((uint32_t)(stain) & 15u) << 16))
+#define SU_LIT2D_CELL_OUTSIDE (1u << 20)
+#define SU_LIT2D_CELL_CALM (1u << 21) /* keeps glowing seams and pools away from worked ground */
+
+typedef struct SuLit2dLight {
+    float x, y, height, radius;        /* radius > 0; a lamp ends there */
+    float color[3];
+    float inner;                       /* no shadows within this distance: the lamp's own housing */
+    float dir[2];                      /* cones: unit direction */
+    float cos_outer, cos_inner;        /* cones: cosines of the half angles; cos_outer <= -1 is a point light */
+} SuLit2dLight;
+
+typedef struct SuLit2dLook {
+    float sun_dir[4];                  /* unit vector to the light (y down, z up); w: shadow softness 0..1 */
+    float sun_color[4];                /* rgb; w: share scattered by the air */
+    float ambient[4];                  /* rgb; w: ambient occlusion strength */
+    float gi[4];                       /* gain, bounce, air extinction per tile, share scattered by the air */
+    float fog[4];                      /* rgb, density */
+    float fog_flow[4];                 /* noise scale, drift x, y (tiles per second), light scatter */
+    float lift[4];                     /* rgb, saturation */
+    float gamma[4];                    /* rgb, contrast */
+    float gain[4];                     /* rgb, vignette */
+    float weather[4];                  /* SU_LIT2D_WEATHER_*, density, wind x, y (tiles per second) */
+    float time[4];                     /* seconds, heat haze in pixels, grain, lightning 0..1 */
+    float style[4];                    /* SU_LIT2D_GROUND_*, seed, ground emission gain, wetness 0..1 */
+    float water[4];                    /* deep rgb, wave height */
+    float water2[4];                   /* shallow rgb, glint */
+    float gas[4];                      /* rgb, density */
+    float rim[4];                      /* creature rim light rgb, falloff */
+} SuLit2dLook;
+
+typedef struct SuRender2dLit {
+    SuRenderHandle albedo, emissive, normal;
+    float view_min[2], view_size[2];   /* the visible rectangle; sizes above 0 and up to 2048 */
+    float margin;                      /* tiles around the view that still light and shade it, 0..32 */
+    const uint32_t *cells;             /* row-major window of the map; tiles outside it fade to black */
+    int32_t cell_x, cell_y;
+    uint32_t cell_w, cell_h;           /* product at most SU_LIT2D_MAX_CELLS; both 0: no map */
+    const SuLit2dLight *lights;
+    uint32_t light_count;
+    SuLit2dLook look;
+} SuRender2dLit;
 
 #define SU_RENDER_OUTPUT_ALPHA_OPAQUE 0u
 #define SU_RENDER_OUTPUT_ALPHA_PREMULTIPLIED 1u
@@ -1092,7 +1183,7 @@ typedef struct SuRenderFrameDesc {
     /* At most 512 nonempty, valid, visible batches are drawn per frame; later batches are skipped.
      * Empty batches are ignored. */
     uint32_t hud_batch_count;
-    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size == sizeof(SuRenderFrameDesc).
+    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V14_SIZE.
      * Sprites blend after 3D meshes and before effects, bloom, and HUD. ---- */
     const SuRender2dSprite *sprites_2d;
     const SuRender2dBatch *sprite_2d_batches;
@@ -1101,15 +1192,21 @@ typedef struct SuRenderFrameDesc {
      * standalone orthographic sprites. Depth-tested sprites must use the scene projection.
      * The camera still needs its usual orientation, fov_y and near_z for the rest of the frame. */
     const SuMat4f *sprite_2d_projection;
+    /* ---- API 15: NULL draws sprites as before. Needs struct_size == sizeof(SuRenderFrameDesc). ---- */
+    const SuRender2dLit *lit_2d;
 } SuRenderFrameDesc;
 #define SU_RENDER_FRAME_DESC_V12_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, hud_batches))
 #define SU_RENDER_FRAME_DESC_V13_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, sprites_2d))
+#define SU_RENDER_FRAME_DESC_V14_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, lit_2d))
 
 /* Draws one camera-relative frame: procedural sky (or clear colour), PBR-lite opaque, masked and blended object
  * meshes, debug instances and lines, additive effects into an RGBA16F target; then tonemapping to the sRGB output
  * and the HUD on top. Same return values as su_render_frame. Upload work queued by resource creation is recorded
  * at the start of the frame, within the budget. */
 SU_RENDER_API uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f);
+
+/* 1 when this device can run the lit 2D pipeline; the first call builds its pipelines. */
+SU_RENDER_API int su_render_lit2d_supported(SuRenderer *r);
 
 /* The rotation-only view matrix of a camera (what su_fx_billboard needs). */
 SU_RENDER_API SuMat4f su_render_camera_view(const SuRenderCamera *c);
