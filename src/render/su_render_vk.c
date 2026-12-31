@@ -1181,6 +1181,8 @@ static int make_pipe(SuRenderer *r, const PipeSpec *s, VkPipeline *out) {
         if (s->vin == VIN_PBR || s->vin == VIN_PBR_COLOR) {
             attr(at, &na, 9, 1, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(DrawInstance, emission));
             attr(at, &na, 10, 1, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(DrawInstance, light_mask));
+        }
+        if (s->vin == VIN_PBR && !s->toon) { /* only pbr.vert reads the paint parameters */
             attr(at, &na, 11, 1, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(DrawInstance, paint));
         }
         if (s->vin == VIN_PBR_COLOR) {
