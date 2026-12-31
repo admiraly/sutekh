@@ -6,8 +6,9 @@ computed for the visible rectangle: every emissive pixel lights its surroundings
 and the sun cast shadows from the height field. Fog, water, gas, weather and colour grading follow. The result enters
 the HDR scene, so bloom, tonemapping and the HUD work as before. This is presentation only, not simulation state.
 
-`lit_2d == NULL` keeps the plain sprite path unchanged, and so does an API 14 caller
-(`struct_size == SU_RENDER_FRAME_DESC_V14_SIZE`), whose descriptor has no such field.
+`lit_2d == NULL` keeps the plain sprite path unchanged, and so does a caller of API 17
+or earlier (`struct_size` up to `SU_RENDER_FRAME_DESC_V17_SIZE`), whose descriptor has no such field. A frame that shows an
+outdoor scene (`sutekh/outdoor.h`) draws no sprites and ignores `lit_2d`.
 
 ```c
 if (su_render_lit2d_supported(renderer)) {

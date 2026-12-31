@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Sums the sky map into the few numbers that light the shaded side of everything, and the sun's colour at the ground.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LIGHT_WRITE
+#include "common.glsl"
+#include "air.glsl"
+layout(local_size_x = 1) in;
+void main() {
+    vec3 sh[9];
+    for (int i = 0; i < 9; i++) sh[i] = vec3(0.0);
+    const int N = 24;
+    vec3 hor = vec3(0.0); float hw = 0.0;
+    vec3 down = vec3(0.0);
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        vec2 uv = (vec2(x, y) + 0.5) / float(N);
+        vec3 d = sky_dir(uv);
+        // solid angle of a cell of the octahedral map
+        vec2 e = uv * 2.0 - 1.0; vec2 p = vec2(e.x + e.y, e.x - e.y) * 0.5;
+        vec3 r = vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
+        float w = 2.0 / (float(N * N) * pow(dot(r, r), 1.5));
+        vec3 c = sky_light(d, max(g.sky.y - 4.6, 0.0));
+        c = min(c, vec3(dot(c, vec3(0.333)) * 3.0 + 1.0));
+        float b[9] = float[9](0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x, 1.092548 * d.x * d.y, 1.092548 * d.y * d.z,
+                              0.315392 * (3.0 * d.z * d.z - 1.0), 1.092548 * d.x * d.z, 0.546274 * (d.x * d.x - d.y * d.y));
+        for (int i = 0; i < 9; i++) sh[i] += c * (b[i] * w);
+        down += c * d.y * w;
+        float k = 1.0 - smoothstep(0.02, 0.3, d.y);
+        hor += c * k; hw += k;
+    }
+    vec3 direct = sun_through(0.02, g.light.y) * (g.light.w > 0.5 ? vec3(g.sun.w) : vec3(0.75, 0.88, 1.15) * g.moon.w);
+    // the ground throws part of the light back up
+    vec3 bounce = (down + direct * max(g.light.y, 0.0) * (1.0 - 0.75 * g.fog.z)) / PI * vec3(0.185, 0.170, 0.135);
+    // cosine-weighted, divided by pi, with the constants of the basis folded in
+    float a0 = 1.0, a1 = 2.0 / 3.0, a2 = 0.25;
+    L.sh[0].rgb = sh[0] * (0.282095 * a0) + bounce * 0.5;
+    L.sh[1].rgb = sh[1] * (0.488603 * a1) - bounce * 0.5;
+    L.sh[2].rgb = sh[2] * (0.488603 * a1);
+    L.sh[3].rgb = sh[3] * (0.488603 * a1);
+    L.sh[4].rgb = sh[4] * (1.092548 * a2);
+    L.sh[5].rgb = sh[5] * (1.092548 * a2);
+    L.sh[6].rgb = sh[6] * (0.315392 * a2);
+    L.sh[7].rgb = sh[7] * (1.092548 * a2);
+    L.sh[8].rgb = sh[8] * (0.546274 * a2);
+    L.direct.rgb = direct * (1.0 - 0.93 * smoothstep(0.55, 0.95, max(g.fog.z, g.wind.w)));
+    L.horizon.rgb = hor / max(hw, 1e-4);
+}

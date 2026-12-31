@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 16u
+#define SU_RENDER_API_VERSION 18u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -1038,7 +1038,7 @@ typedef struct SuRender2dBatch {
     uint32_t reserved;                 /* zero */
 } SuRender2dBatch;
 
-/* ---- lit 2D pipeline (API 15) ----
+/* ---- lit 2D pipeline (API 18) ----
  *
  * With SuRenderFrameDesc.lit_2d set, the frame's 2D sprites are not blended straight into the scene. They write albedo,
  * normals, heights and emission into surface buffers on top of a procedural ground, and are then lit: every emissive
@@ -1183,7 +1183,7 @@ typedef struct SuRenderFrameDesc {
     /* At most 512 nonempty, valid, visible batches are drawn per frame; later batches are skipped.
      * Empty batches are ignored. */
     uint32_t hud_batch_count;
-    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V14_SIZE.
+    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V16_SIZE.
      * Sprites blend after 3D meshes and before effects, bloom, and HUD. ---- */
     const SuRender2dSprite *sprites_2d;
     const SuRender2dBatch *sprite_2d_batches;
@@ -1192,12 +1192,18 @@ typedef struct SuRenderFrameDesc {
      * standalone orthographic sprites. Depth-tested sprites must use the scene projection.
      * The camera still needs its usual orientation, fov_y and near_z for the rest of the frame. */
     const SuMat4f *sprite_2d_projection;
-    /* ---- API 15: NULL draws sprites as before. Needs struct_size == sizeof(SuRenderFrameDesc). ---- */
+    /* ---- API 17: an outdoor scene (sutekh/outdoor.h) drawn instead of this description's objects, sprites, effects and
+     * sky. Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V17_SIZE. ---- */
+    struct SuOutdoor *outdoor;         /* NULL: none */
+    const struct SuOutdoorFrame *outdoor_frame;
+    /* ---- API 18: NULL draws sprites as before. Ignored with an outdoor scene.
+     * Fields after this line need struct_size == sizeof(SuRenderFrameDesc). ---- */
     const SuRender2dLit *lit_2d;
 } SuRenderFrameDesc;
 #define SU_RENDER_FRAME_DESC_V12_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, hud_batches))
 #define SU_RENDER_FRAME_DESC_V13_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, sprites_2d))
-#define SU_RENDER_FRAME_DESC_V14_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, lit_2d))
+#define SU_RENDER_FRAME_DESC_V16_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, outdoor))
+#define SU_RENDER_FRAME_DESC_V17_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, lit_2d))
 
 /* Draws one camera-relative frame: procedural sky (or clear colour), PBR-lite opaque, masked and blended object
  * meshes, debug instances and lines, additive effects into an RGBA16F target; then tonemapping to the sRGB output

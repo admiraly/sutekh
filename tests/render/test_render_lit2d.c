@@ -260,7 +260,7 @@ static void refused(SuRenderer *r, const SuRenderHandle atlas[3], const SuMat4f 
 #undef REFUSE
 }
 
-/* The plain sprite path before and after lit frames, and API 14 callers, which do not know lit_2d. */
+/* The plain sprite path before and after lit frames, and callers of API 17 and earlier, which do not know lit_2d. */
 static void plain_frames(SuRenderer *r, const SuRenderHandle atlas[3], const SuMat4f *projection, int first) {
     Scene s;
     dark_room(&s, atlas, projection);
@@ -272,7 +272,10 @@ static void plain_frames(SuRenderer *r, const SuRenderHandle atlas[3], const SuM
     if (first) memcpy(plain, image, sizeof image);
     CHECK(brightest() > 100 && memcmp(plain, image, sizeof image) == 0);
     s.frame.lit_2d = &s.lit;
-    s.frame.struct_size = SU_RENDER_FRAME_DESC_V14_SIZE;
+    s.frame.struct_size = SU_RENDER_FRAME_DESC_V17_SIZE;
+    draw(r, &s);
+    CHECK(memcmp(plain, image, sizeof image) == 0);
+    s.frame.struct_size = SU_RENDER_FRAME_DESC_V16_SIZE;
     draw(r, &s);
     CHECK(memcmp(plain, image, sizeof image) == 0);
     s.sprites[0].flags = SU_RENDER_2D_UNLIT; /* a lit-only flag */

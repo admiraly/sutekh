@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Glow of very bright spots: the picture halved again and again, then added back up.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D o_img;
+layout(set = 1, binding = 10) uniform sampler2D t_a;
+layout(set = 1, binding = 11) uniform sampler2D t_b;
+layout(push_constant) uniform Push { uint mode; } pc; // 0 first, 1 down, 2 up
+vec3 take(vec2 uv) { vec3 c = min(textureLod(t_a, uv, 0.0).rgb, vec3(2000.0)); if (pc.mode == 0u) c /= 1.0 + max(c.r, max(c.g, c.b)) * L.direct.w * 0.25; return c; }
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(o_img);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz), e = 0.5 / vec2(textureSize(t_a, 0));
+    vec3 c;
+    if (pc.mode < 2u) {
+        c = take(uv) * 0.5 + (take(uv + e * vec2(2.0, 2.0)) + take(uv + e * vec2(-2.0, 2.0)) + take(uv + e * vec2(2.0, -2.0)) + take(uv + e * vec2(-2.0, -2.0))) * 0.125;
+        c = max(c, vec3(0.0));
+    } else {
+        vec3 s = (take(uv + e * vec2(2.0, 0.0)) + take(uv - e * vec2(2.0, 0.0)) + take(uv + e * vec2(0.0, 2.0)) + take(uv - e * vec2(0.0, 2.0))) * 0.125 + take(uv) * 0.5;
+        c = textureLod(t_b, uv, 0.0).rgb * 0.45 + s * 0.55;
+    }
+    imageStore(o_img, px, vec4(c, 1.0));
+}

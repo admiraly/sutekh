@@ -72,7 +72,7 @@ bit-identical committed state at every tick: columns, entity table, event log an
   - Linux GCC 16.2 Release (VM tiers).
   - Windows LLVM clang 20.1 (target `x86_64-pc-windows-msvc`, MSVC libraries and UCRT) Release, with and without the
     native tier.
-  - Windows MSVC `cl` 19.51 Release.
+  - Windows MSVC `cl` 19.52 Release.
   - Debug builds of Linux GCC (with and without native), Windows clang and Windows MSVC.
 
   A leg stays qualified only while its CI job passes.
@@ -302,6 +302,12 @@ CI legs: observed on PR #145, run 40271629352, commit `16c99ca`. All 14 jobs pas
 | `determinism-windows` MSVC `cl`, Release | MSVC 19.51.36260.0 | reference, planned, mixed_vm; DLL | Linux GCC and Linux Clang, every mode: 54 of 54 |
 | `determinism-play-windows-on-linux` | GNU 15.2.0, native | reference, planned, mixed, native | all three Windows legs: 108 of 108 |
 | `determinism-compare` | | | 36 of 36 manifests (static and DLL, every mode, every leg) equal the expectation |
+
+**Compiler updates since that run.** The table shows what PR #145 observed. `windows-latest` has moved to a newer MSVC
+since. Observed on PR #215, run 52738877557, commit `69ab898`, with MSVC 19.52.37032 and unchanged expectations:
+`determinism-windows` MSVC `cl` passed and matched every digest of the Linux GCC and Linux Clang replays,
+`determinism-play-windows-on-linux` matched every digest of the MSVC replays, and `determinism-compare` found 36 of 36
+manifests equal to the expectation.
 
 The existing jobs also run the determinism ctests on their builds, and all passed: `gcc16` (GCC 16.2 Release),
 `runtime` (Debug), `runtime-native`, `runtime-windows` (clang Debug) and `runtime-windows-msvc` (Debug).
