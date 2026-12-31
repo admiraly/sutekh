@@ -60,6 +60,7 @@
     X(vkGetPhysicalDeviceProperties)                \
     X(vkGetPhysicalDeviceProperties2)               \
     X(vkGetPhysicalDeviceFeatures)                  \
+    X(vkGetPhysicalDeviceFeatures2)                 \
     X(vkGetPhysicalDeviceQueueFamilyProperties)     \
     X(vkGetPhysicalDeviceMemoryProperties)          \
     X(vkGetPhysicalDeviceFormatProperties)          \
@@ -108,6 +109,9 @@
     X(vkCreateGraphicsPipelines)       \
     X(vkCreateComputePipelines)        \
     X(vkCmdDispatch)                  \
+    X(vkCmdDrawIndirect)               \
+    X(vkCmdDrawIndexedIndirect)        \
+    X(vkCreateRenderPass2)             \
     X(vkDestroyPipeline)               \
     X(vkCreatePipelineCache)           \
     X(vkDestroyPipelineCache)          \
@@ -506,6 +510,7 @@ struct SuRenderer {
     VkPhysicalDeviceProperties props;
     int anisotropy;
     int bc;
+    char outdoor_missing[96];           /* why su_outdoor_create cannot work on this device; empty = it can */
     uint32_t family;
     VkDevice dev;
     VkQueue queue;

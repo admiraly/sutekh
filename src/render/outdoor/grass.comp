@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Plants grass around the camera: each run handles one square of ground, tries a grid of jittered spots, keeps those
+// that stand in grass and in view, and thins them with distance while the remaining blades grow wider.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0, std430) writeonly buffer OutBlades { uvec4 o_blades[]; };
+struct Cmd { uint vertex_count, instance_count, first_vertex, first_instance; };
+layout(set = 1, binding = 1, std430) buffer Cmds { Cmd cmd[2]; };
+layout(push_constant) uniform Push {
+    vec4 plane[5];
+    vec2 corner;     // of the square, region space
+    float size;
+    uint side;       // spots per side
+    uint cap;        // blades each of the two lists can hold
+    float reach;     // grass ends here (m)
+} pc;
+void main() {
+    uvec2 q = gl_GlobalInvocationID.xy;
+    if (q.x >= pc.side || q.y >= pc.side) return;
+    float cell = pc.size / float(pc.side);
+    vec2 id = floor(pc.corner / cell + 0.5) + vec2(q);
+    vec2 r = hash2(id), r2 = hash2(id + 91.7);
+    vec2 xz = (id + r) * cell;
+    if (abs(xz.x) > g.ground.x - 1.0 || abs(xz.y) > g.ground.x - 1.0) return;
+    float d = distance(xz, g.cam.xz);
+    // thinning: far away only some of the blades remain
+    float keep = mix(1.0, 0.16, smoothstep(pc.reach * 0.10, pc.reach * 0.75, d)) * (1.0 - smoothstep(pc.reach * 0.75, pc.reach, d));
+    if (r2.x > keep) return;
+    vec2 ruv = region_uv(xz);
+    vec4 s0 = textureLod(t_shares0, ruv, 0.0);
+    vec4 s1 = textureLod(t_shares1, ruv, 0.0);
+    vec4 nz = textureLod(t_noise, xz * 0.017, 0.0);
+    float lush = 0.0;
+    for (int i = 0; i < 4; i++) lush += s0[i] * g.layer[i].w + s1[i] * g.layer[i + 4].w;
+    float dens = smoothstep(0.30, 0.75, lush + (nz.r - 0.5) * 0.5);
+    if (r2.y >= dens) return;
+    vec3 gn = ground_normal(xz);
+    if (gn.y < 0.72) return;
+    float y = ground_height(xz);
+    vec3 p = vec3(xz.x, y, xz.y) - g.cam.xyz;
+    for (int k = 0; k < 5; k++) if (dot(pc.plane[k].xyz, p) + pc.plane[k].w < -max(0.6, g.grass.w)) return;
+    float clump = textureLod(t_noise, xz * 0.09, 0.0).b;
+    float h = mix(0.13, 0.60, clump * clump) * mix(0.55, 1.25, hash1(id + 3.3)) * mix(0.6, 1.2, nz.b) * mix(0.55, 1.0, sat(lush));
+    float wide = mix(0.0036, 0.0070, r.x) * mix(1.0, 3.2, smoothstep(pc.reach * 0.1, pc.reach, d));
+    h *= mix(1.0, 0.75, smoothstep(pc.reach * 0.6, pc.reach, d));
+    uint list = d < 11.0 ? 0u : 1u;
+    uint n = atomicAdd(cmd[list].instance_count, 1u);
+    if (n >= pc.cap) { atomicAdd(cmd[list].instance_count, 0xFFFFFFFFu); return; }
+    float dry = sat(nz.a * 1.5 - 0.35 + (hash1(id + 7.1) - 0.5) * 0.7);
+    o_blades[list * pc.cap + n] = uvec4(floatBitsToUint(xz.x), floatBitsToUint(y), floatBitsToUint(xz.y),
+                                        packUnorm4x8(vec4(h / 0.8, wide / 0.04, hash1(id + 5.7), dry)));
+}

@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// The sky with its clouds, for every upward direction, a few rows per frame. Clouds are far away, so a map made for
+// one spot holds for the whole region, and background, mirrors, haze and sky light all come from the same map.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "air.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D o_sky;
+layout(set = 1, binding = 10) uniform sampler3D t_block;
+layout(push_constant) uniform Push { uint first_row; uint rows; float time; float steps; } pc;
+const float LOW_ = 1.35, HIGH = 3.6; // km
+float dens(vec3 p, float h, vec3 d, bool fine) {
+    float f = sat((h - LOW_) / (HIGH - LOW_));
+    vec2 drift = g.wind.xy * pc.time * 0.014;
+    vec3 q = vec3(p.x - drift.x, h * 1.25, p.z - drift.y);
+    float big = textureLod(t_noise, q.xz * 0.0135, 0.0).b * 0.7 + textureLod(t_noise, q.xz * 0.037 + 0.2, 0.0).b * 0.3;
+    float cover = g.fog.z;
+    // the storm that sank the fleet still stands over the sea
+    float st = g.storm.z * smoothstep(0.35, 0.93, dot(normalize(p.xz + vec2(1e-4)), g.storm.xy)) * smoothstep(3.0, 16.0, length(p.xz));
+    cover = mix(cover, 1.0, st);
+    float cov = smoothstep(0.80 - cover * 0.62, 1.02 - cover * 0.52, big + st * 0.35);
+    if (cov <= 0.0) return 0.0;
+    float shape = smoothstep(0.0, 0.10, f) * smoothstep(1.0, mix(0.35, 0.85, max(cover * 0.7, st)), f);
+    vec4 n = textureLod(t_block, q * vec3(0.17, 0.21, 0.17), 0.0);
+    float b = n.r * shape;
+    float v = sat((b - (1.0 - cov)) / max(cov, 0.05));
+    if (v <= 0.0) return 0.0;
+    if (fine) {
+        vec4 e = textureLod(t_block, q * vec3(0.83, 0.93, 0.83) + vec3(0.0, -pc.time * 0.002, 0.0), 0.0);
+        float er = e.g * 0.65 + e.b * 0.35;
+        v = sat((v - (1.0 - er) * 0.32) / 0.68);
+    }
+    return v * mix(1.0, 2.2, st) * mix(0.75, 1.5, f);
+}
+float hg(float mu, float k) { return (1.0 - k * k) / (4.0 * PI * pow(1.0 + k * k - 2.0 * k * mu, 1.5)); }
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, int(pc.first_row));
+    ivec2 sz = imageSize(o_sky);
+    if (gl_GlobalInvocationID.y >= pc.rows || px.x >= sz.x || px.y >= sz.y) return;
+    vec3 d = sky_dir((vec2(px) + 0.5) / vec2(sz));
+    vec3 thr;
+    vec3 c = air_glow(d, g.sun.xyz, g.sun.w, thr);
+    if (g.moon.w > 0.0) { vec3 t2; c += air_glow(d, g.moon.xyz, g.moon.w, t2) * vec3(0.75, 0.88, 1.15); }
+    c += vec3(0.00022, 0.00030, 0.00052) * thr; // starlight and airglow
+    vec3 key = g.light.xyz;
+    vec3 keyc = sun_through(2.2, key.y + 0.03) * (g.light.w > 0.5 ? vec3(g.sun.w) : vec3(0.75, 0.88, 1.15) * g.moon.w);
+    // march through the cloud layer
+    vec3 o = vec3(0.0, R_EARTH, 0.0);
+    float t0 = ray_sphere(o, d, R_EARTH + LOW_), t1 = ray_sphere(o, d, R_EARTH + HIGH);
+    if (d.y > 0.004 && t0 < 90.0) {
+        t1 = min(t1, t0 + 14.0);
+        int n = int(mix(pc.steps * 1.6, pc.steps, sat(d.y * 2.0)));
+        float dt = (t1 - t0) / float(n);
+        // long steps through clear air; at the first bit of cloud one step back and on in short ones
+        float small = dt * 0.2, stepd = dt;
+        float j = ign(vec2(px)) * 0.5 + 0.25, t = t0 + small * j;
+        int clear_ = 0;
+        float trans = 1.0;
+        vec3 sum = vec3(0.0);
+        float mu = dot(d, key);
+        float phase = mix(hg(mu, 0.78), hg(mu, -0.22), 0.38) + 0.018;
+        float depth = 0.0, dw = 0.0;
+        vec3 amb_hi = c * 0.55 + sky_light(vec3(0.0, 1.0, 0.0), g.sky.y) * 0.9;
+        vec3 zen = air_glow(vec3(0.0, 1.0, 0.0), g.sun.xyz, g.sun.w, thr) + vec3(0.0004, 0.0005, 0.0008) + (g.moon.w > 0.0 ? vec3(0.010, 0.013, 0.020) * g.moon.w : vec3(0.0));
+        for (int i = 0; i < n * 3 && t < t1 && trans > 0.01; i++, t += stepd) {
+            vec3 p = o + d * t;
+            float h = length(p) - R_EARTH;
+            float v = dens(p, h, d, true);
+            if (v <= 0.0) {
+                if (stepd == small && ++clear_ > 5) stepd = dt;
+                continue;
+            }
+            clear_ = 0;
+            if (stepd == dt) { stepd = small; t -= dt; continue; }
+            float sigma = v * 13.0;
+            float od = 0.0, ls = 0.10;
+            vec3 lp = p;
+            for (int k = 0; k < 5; k++) {
+                lp += key * ls;
+                od += dens(lp, length(lp) - R_EARTH, d, k < 2) * 13.0 * ls;
+                ls *= 1.75;
+            }
+            // several bounces inside the cloud: each softer and deeper than the last
+            float beer = exp(-od) + 0.38 * exp(-od * 0.28) * 0.9 + 0.13 * exp(-od * 0.07);
+            float f = sat((h - LOW_) / (HIGH - LOW_));
+            vec3 light_ = keyc * beer * phase * (1.0 - 0.55 * exp(-sigma * 0.30)) * 1.9 + zen * mix(0.32, 1.05, f) * 0.62;
+            float keep = exp(-sigma * small);
+            sum += trans * light_ * (1.0 - keep);
+            depth += t * trans * (1.0 - keep); dw += trans * (1.0 - keep);
+            trans *= keep;
+        }
+        if (dw > 1e-4) {
+            float haze = exp(-(depth / dw) * mix(0.018, 0.034, g.wind.w));
+            float cover = 1.0 - trans;
+            c = mix(c, (sum / max(cover, 1e-3)) * haze + c * (1.0 - haze), cover);
+        }
+    }
+    // thin high veils
+    if (d.y > 0.02) {
+        vec2 q = d.xz / (d.y + 0.08) * 7.5 - g.wind.xy * pc.time * 0.006;
+        float ci = textureLod(t_noise, q * vec2(0.020, 0.052), 0.0).b * textureLod(t_noise, q * vec2(0.061, 0.11) + 0.4, 0.0).r;
+        float a = smoothstep(0.26, 0.55, ci) * 0.34 * smoothstep(0.02, 0.25, d.y) * (1.0 - g.wind.w);
+        c += keyc * a * (hg(dot(d, key), 0.55) + 0.05) * 0.9 + c * a * 0.4;
+    }
+    imageStore(o_sky, px, vec4(min(c, vec3(6000.0)), 1.0));
+}

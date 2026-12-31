@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Tiling noise made once at start: a 2D sheet for ground, wind and foam, and a 3D block the clouds are cut from.
+#version 460
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 1, binding = 6, rgba8) uniform writeonly image2D o_flat;
+layout(set = 1, binding = 7, rgba8) uniform writeonly image3D o_block;
+layout(push_constant) uniform Push { uint block; } pc;
+vec3 h3(ivec3 p, int per) { p = (p % per + per) % per; uvec3 q = uvec3(p) * uvec3(1597334673u, 3812015801u, 2798796415u); uint n = q.x ^ q.y ^ q.z; uvec3 r = n * uvec3(1597334673u, 3812015801u, 2798796415u); r ^= r >> 15; return vec3(r) / 4294967295.0; }
+float grad(vec3 x, int per) {
+    ivec3 i = ivec3(floor(x)); vec3 f = fract(x), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float r[8];
+    for (int k = 0; k < 8; k++) { ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2); r[k] = dot(h3(i + o, per) * 2.0 - 1.0, f - vec3(o)); }
+    return mix(mix(mix(r[0], r[1], u.x), mix(r[2], r[3], u.x), u.y), mix(mix(r[4], r[5], u.x), mix(r[6], r[7], u.x), u.y), u.z);
+}
+float cell(vec3 x, int per) {
+    ivec3 i = ivec3(floor(x)); vec3 f = fract(x); float d = 1e9;
+    for (int k = 0; k < 27; k++) { ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1; vec3 r = vec3(o) + h3(i + o, per) - f; d = min(d, dot(r, r)); }
+    return clamp(1.0 - sqrt(d), 0.0, 1.0);
+}
+float fbm(vec3 x, int per, int oct) { float a = 0.5, s = 0.0; for (int i = 0; i < oct; i++) { s += a * grad(x, per); x *= 2.0; per *= 2; a *= 0.5; } return s; }
+float cells(vec3 x, int per) { return cell(x, per) * 0.625 + cell(x * 2.0, per * 2) * 0.25 + cell(x * 4.0, per * 4) * 0.125; }
+void main() {
+    if (pc.block == 0u) {
+        vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(imageSize(o_flat));
+        float a = fbm(vec3(uv * 16.0, 0.5), 16, 5) * 0.95 + 0.5;
+        float b = 1.0 - abs(fbm(vec3(uv * 12.0, 3.5), 12, 5)) * 3.4; // ridges: the lace of foam and of light under water
+        float c = fbm(vec3(uv * 5.0, 7.5), 5, 5) * 1.15 + 0.5;
+        float d = fbm(vec3(uv * 9.0, 11.5), 9, 4) * 1.05 + 0.5;
+        imageStore(o_flat, ivec2(gl_GlobalInvocationID.xy), vec4(a, b, c, d));
+    } else {
+        vec3 uv = (vec3(gl_GlobalInvocationID) + 0.5) / vec3(imageSize(o_block));
+        float p = fbm(uv * 4.0, 4, 5) * 1.1 + 0.5;
+        float w = cells(uv * 4.0, 4);
+        float base = clamp((p - (1.0 - w) * 0.62) / (1.0 - (1.0 - w) * 0.62) * 1.15 + 0.12, 0.0, 1.0);
+        imageStore(o_block, ivec3(gl_GlobalInvocationID), vec4(base, cells(uv * 8.0, 8), cells(uv * 14.0, 14), p));
+    }
+}

@@ -26,6 +26,7 @@ typedef unsigned long VisualID;
 #endif
 
 #include "ir/su_sha256.h"
+#include "render/su_outdoor_int.h"
 #include "render/su_render_shaders.h"
 #include "render/su_render_haze.h"
 
@@ -189,7 +190,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
     } else {
         v->warnings++;
     }
-    if (v->printed < 8u) {
+    if (v->printed < (error ? 24u : 8u)) { /* warnings must not use up the room for errors */
         v->printed++;
         fprintf(stderr, "vulkan validation %s: %s\n", error ? "error" : "warning",
                 data != NULL && data->pMessage != NULL ? data->pMessage : "");
@@ -3147,7 +3148,53 @@ static VkResult create_native_surface(SuRenderer *r, const SuRenderDesc *d) {
 }
 #endif
 
+/* What sutekh/outdoor.h needs beyond the baseline is switched on when the device has all of it; else outdoor_missing
+ * names the first thing absent and nothing changes for everybody else. */
+static void outdoor_features(SuRenderer *r, const VkPhysicalDeviceFeatures *have, VkPhysicalDeviceFeatures *want,
+                             VkPhysicalDeviceVulkan12Features *want12) {
+    VkPhysicalDeviceVulkan12Features h;
+    VkPhysicalDeviceFeatures2 q;
+    VkFormatProperties fp;
+    const char *miss = NULL;
+    memset(want12, 0, sizeof *want12);
+    want12->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    memset(&h, 0, sizeof h);
+    h.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    memset(&q, 0, sizeof q);
+    q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    q.pNext = &h;
+    r->f.vkGetPhysicalDeviceFeatures2(r->pd, &q);
+    if (!have->multiDrawIndirect) miss = "multi-draw indirect";
+    else if (!have->drawIndirectFirstInstance) miss = "indirect draws with a first instance";
+    else if (!have->depthClamp) miss = "depth clamping";
+    else if (!have->shaderStorageImageExtendedFormats) miss = "extended storage image formats";
+    else if (!have->textureCompressionBC) miss = "BC compressed textures";
+    else if (!h.runtimeDescriptorArray || !h.descriptorBindingPartiallyBound || !h.descriptorBindingSampledImageUpdateAfterBind ||
+             !h.shaderSampledImageArrayNonUniformIndexing) miss = "descriptor indexing";
+    else if (!r->info.gpu_particles) miss = "a graphics queue that also computes";
+    if (miss == NULL) {
+        r->f.vkGetPhysicalDeviceFormatProperties(r->pd, VK_FORMAT_R32G32_SFLOAT, &fp);
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0u) miss = "filtering of 32-bit floats";
+        r->f.vkGetPhysicalDeviceFormatProperties(r->pd, VK_FORMAT_A2B10G10R10_SNORM_PACK32, &fp);
+        if ((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0u) miss = "10-bit signed vertex data";
+    }
+    if (miss != NULL) {
+        snprintf(r->outdoor_missing, sizeof r->outdoor_missing, "%s", miss);
+        return;
+    }
+    want->multiDrawIndirect = VK_TRUE;
+    want->drawIndirectFirstInstance = VK_TRUE;
+    want->depthClamp = VK_TRUE;
+    want->shaderStorageImageExtendedFormats = VK_TRUE;
+    want12->descriptorIndexing = h.descriptorIndexing;
+    want12->runtimeDescriptorArray = VK_TRUE;
+    want12->descriptorBindingPartiallyBound = VK_TRUE;
+    want12->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    want12->shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+}
+
 uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char message[256]) {
+    VkPhysicalDeviceVulkan12Features want12;
     SuRenderer *r;
     VkPhysicalDevice pds[MAX_DEVICES];
     SuRenderDeviceInfo infos[MAX_DEVICES];
@@ -3293,6 +3340,7 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     r->bc = have.textureCompressionBC == VK_TRUE;
     want.samplerAnisotropy = have.samplerAnisotropy;
     want.textureCompressionBC = have.textureCompressionBC;
+    outdoor_features(r, &have, &want, &want12);
     memset(&qi, 0, sizeof qi);
     qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qi.queueFamilyIndex = r->family;
@@ -3306,6 +3354,7 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     di.enabledExtensionCount = r->offscreen ? 0u : 1u;
     di.ppEnabledExtensionNames = dev_exts;
     di.pEnabledFeatures = &want;
+    di.pNext = r->outdoor_missing[0] == '\0' ? &want12 : NULL;
     vr = r->f.vkCreateDevice(r->pd, &di, NULL, &r->dev);
     if (vr != VK_SUCCESS) {
         return create_fail(r, SU_E_UNSUPPORTED_METHOD, message, "vkCreateDevice failed (VkResult %d)", (int)vr);
@@ -3514,6 +3563,7 @@ typedef struct FrameIn {
     float proj_y;
     uint32_t shadow_size;     /* > 0: sun shadows requested at this map size */
     uint32_t shadow_layers;   /* with it: cascades (1 for the single map) */
+    SuOutdoor *outdoor;       /* NULL, or the scene that replaces everything but the output pass and the HUD */
 } FrameIn;
 
 static int haze_scissor(const SuHazeVolume *volume, const FrameIn *in, uint32_t width, uint32_t height, VkRect2D *rect) {
@@ -3657,6 +3707,10 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     if (!su_rvk_particles_prepare(r, fr, in->scene)) return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "particle buffers");
     if (in->scene != NULL && in->scene->sprite_2d_count != 0u && !prepare_sprite_storage(r, fr)) {
         return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "sprite instance buffers or descriptors");
+    }
+    if (in->outdoor != NULL) {
+        uint32_t st = od_prepare(in->outdoor, r->frame_slot, in->scene);
+        if (st != SU_OK) return su_rvk_fail(r, st, "outdoor scene: %s", su_outdoor_last_error(in->outdoor));
     }
     if (!r->offscreen) {
         /* Bounded (SuRenderDesc.acquire_timeout_us): a compositor that stops releasing images (a hidden window
@@ -3852,6 +3906,12 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         memset(r->stats.lod_nodes, 0, sizeof r->stats.lod_nodes);
     }
     r->stats.scene_cpu_ms = su_rvk_now_ms() - ts0;
+    if (in->outdoor != NULL) {
+        /* the outdoor scene brings its own shadows, scene passes and glow; only the output pass is shared */
+        r->stats.draws = r->stats.bloom_levels_active = r->stats.post_passes = 0;
+        od_record(in->outdoor, r->frame_slot, cmd);
+        goto output_pass;
+    }
 
     /* ---- sun shadow pass (before the scene; also once to give a fresh map its sampled layout) ---- */
     {
@@ -4037,7 +4097,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         su_rvk_scene_draw(r, fr, cmd, n_items, 2, in->scene);
     }
     r->stats.sprites_2d_drawn = r->stats.sprite_2d_draws = 0;
-    if (in->scene != NULL && in->scene->struct_size == sizeof *in->scene && in->scene->sprite_2d_count != 0u) {
+    if (in->scene != NULL && in->scene->struct_size >= SU_RENDER_FRAME_DESC_V16_SIZE && in->scene->sprite_2d_count != 0u) {
         draw_sprites(r, fr, cmd, in->scene, &in->scene_vp);
     }
     if (n_fx > 0u) {
@@ -4160,6 +4220,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     }
 
     /* ---- output pass: tonemap, then the HUD ---- */
+output_pass:
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rp.renderArea.extent.width = r->width;
@@ -4176,7 +4237,9 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         pp.p[1] = (float)in->tonemap + (in->output_alpha ? 2.0f : 0.0f);
         pp.p[2] = 1.0f / (float)r->width;
         pp.p[3] = 1.0f / (float)r->height;
-        if (r->stats.bloom_levels_active != 0u) {
+        if (in->outdoor != NULL) {
+            od_finish(in->outdoor, r->frame_slot, cmd);
+        } else if (r->stats.bloom_levels_active != 0u) {
             BloomPush bp;
             memset(&bp, 0, sizeof bp);
             bp.a[0] = in->exposure;
@@ -4309,6 +4372,9 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         }
     }
     r->f.vkCmdEndRenderPass(cmd);
+    if (in->outdoor != NULL) {
+        od_end(in->outdoor, r->frame_slot, cmd);
+    }
     if (r->offscreen) {
         VkBufferImageCopy copy;
         VkMemoryBarrier mb;
@@ -4496,6 +4562,7 @@ static int sprites_valid(const SuRenderFrameDesc *f) {
 
 uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     FrameIn in;
+    SuRenderFrameDesc only;
     SuMat4f view;
     SuMat4f proj;
     const SuRenderLighting *l;
@@ -4503,7 +4570,8 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     SuVec3f up;
     float len;
     if (r == NULL || f == NULL ||
-        (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V13_SIZE &&
+        (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V16_SIZE &&
+         f->struct_size != SU_RENDER_FRAME_DESC_V13_SIZE &&
          f->struct_size != SU_RENDER_FRAME_DESC_V12_SIZE) ||
         (f->objects == NULL && f->object_count > 0u) ||
         (f->debug_instances == NULL && f->debug_instance_count > 0u) || (f->lines == NULL && f->line_vertex_count > 0u) ||
@@ -4516,7 +4584,20 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
         !isfinite(f->time_seconds) || !(f->camera.fov_y > 0.0f && f->camera.fov_y < 3.1f) || !(f->camera.near_z > 0.0f)) {
         return SU_E_INVALID_ARGUMENT;
     }
-    if (f->struct_size == sizeof *f && !sprites_valid(f)) {
+    memset(&in, 0, sizeof in);
+    if (f->struct_size == sizeof *f && f->outdoor != NULL) {
+        if (f->outdoor->r != r) return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "the outdoor scene belongs to another renderer");
+        in.outdoor = f->outdoor;
+        only = *f;
+        only.object_count = only.debug_instance_count = only.line_vertex_count = only.fx_vertex_count = 0;
+        only.fx_tex_vertex_count = only.fx_batch_count = only.haze_count = only.flame_count = 0;
+        only.particle_emitter_count = only.point_light_count = only.sprite_2d_count = only.sprite_2d_batch_count = 0;
+        only.sky_cube = 0;
+        only.shadow.flags = 0;
+        only.post.flags = 0;
+        f = &only;
+    }
+    if (f->struct_size >= SU_RENDER_FRAME_DESC_V16_SIZE && !sprites_valid(f)) {
         return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid 2D sprite instances, batches or projection");
     }
     l = &f->light;
@@ -4533,7 +4614,6 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     if (!su_rvk_flames_valid(f)) {
         return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid flame volume instances");
     }
-    memset(&in, 0, sizeof in);
     view = su_render_camera_view(&f->camera);
     if (!su_point_lights_prepare(f->point_lights, f->point_light_count, f->camera.pos, in.ubo.point_lights)) {
         return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid point light list");

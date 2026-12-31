@@ -2,6 +2,8 @@
 
 Deterministic compute emitters and their CPU reference: [GPU particles](GPU_PARTICLES.md).
 
+Land, sea, sky, plants and characters of a region of a few km: [Outdoor scenes](OUTDOOR_SCENES.md).
+
 Layered unlit quad and resident mesh effects are implemented in
 [Layered FX](LAYERED_FX.md), including API defaults, sorting and validation.
 **Later-stage contracts. Do not implement these before the headless gates.**

@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Fixed part of the atmosphere (after S. Hillaire's model): how much sunlight survives on its way to a height.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "air.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D o_img;
+void main() {
+    ivec2 s = imageSize(o_img);
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(s);
+    float h = uv.y * uv.y * AIR_TOP;
+    float mu = uv.x * 1.2 - 0.2;
+    vec3 p = vec3(0.0, R_EARTH + h, 0.0), d = vec3(sqrt(max(1.0 - mu * mu, 0.0)), mu, 0.0);
+    float len = ray_sphere(p, d, R_EARTH + AIR_TOP);
+    vec3 od = vec3(0.0);
+    const int N = 40;
+    for (int i = 0; i < N; i++) {
+        vec3 q = p + d * (len * (float(i) + 0.5) / float(N));
+        float r, m; vec3 e;
+        air(length(q) - R_EARTH, r, m, e);
+        od += e * (len / float(N));
+    }
+    imageStore(o_img, ivec2(gl_GlobalInvocationID.xy), vec4(exp(-od), 1.0));
+}

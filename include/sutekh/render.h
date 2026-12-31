@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define SU_RENDER_API
-#define SU_RENDER_API_VERSION 16u
+#define SU_RENDER_API_VERSION 17u
 
 /* ---- math (column-major 4x4, right-handed world, +y up, cameras look down -z) ---- */
 
@@ -1091,7 +1091,7 @@ typedef struct SuRenderFrameDesc {
     /* At most 512 nonempty, valid, visible batches are drawn per frame; later batches are skipped.
      * Empty batches are ignored. */
     uint32_t hud_batch_count;
-    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size == sizeof(SuRenderFrameDesc).
+    /* ---- API 14: instanced 2D sprites. Fields after this line need struct_size >= SU_RENDER_FRAME_DESC_V16_SIZE.
      * Sprites blend after 3D meshes and before effects, bloom, and HUD. ---- */
     const SuRender2dSprite *sprites_2d;
     const SuRender2dBatch *sprite_2d_batches;
@@ -1100,9 +1100,14 @@ typedef struct SuRenderFrameDesc {
      * standalone orthographic sprites. Depth-tested sprites must use the scene projection.
      * The camera still needs its usual orientation, fov_y and near_z for the rest of the frame. */
     const SuMat4f *sprite_2d_projection;
+    /* ---- API 17: an outdoor scene (sutekh/outdoor.h) drawn instead of this description's objects, effects and sky.
+     * Fields after this line need struct_size == sizeof(SuRenderFrameDesc). ---- */
+    struct SuOutdoor *outdoor;         /* NULL: none */
+    const struct SuOutdoorFrame *outdoor_frame;
 } SuRenderFrameDesc;
 #define SU_RENDER_FRAME_DESC_V12_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, hud_batches))
 #define SU_RENDER_FRAME_DESC_V13_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, sprites_2d))
+#define SU_RENDER_FRAME_DESC_V16_SIZE ((uint32_t)offsetof(SuRenderFrameDesc, outdoor))
 
 /* Draws one camera-relative frame: procedural sky (or clear colour), PBR-lite opaque, masked and blended object
  * meshes, debug instances and lines, additive effects into an RGBA16F target; then tonemapping to the sRGB output
