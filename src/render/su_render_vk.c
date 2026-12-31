@@ -2839,6 +2839,7 @@ void su_render_destroy(SuRenderer *r) {
         (void)r->f.vkDeviceWaitIdle(r->dev);
         cache_save(r);
         su_rvk_res_shutdown(r);
+        su_rvk_lit2d_shutdown(r);
         destroy_targets(r);
         if (r->swapchain != VK_NULL_HANDLE) {
             r->f.vkDestroySwapchainKHR(r->dev, r->swapchain, NULL);
@@ -3420,6 +3421,10 @@ uint32_t su_render_create(const SuRenderDesc *desc, SuRenderer **out, char messa
     return SU_OK;
 }
 
+int su_render_lit2d_supported(SuRenderer *r) {
+    return r != NULL && su_rvk_lit2d_supported(r);
+}
+
 uint32_t su_render_device(const SuRenderer *r, SuRenderDeviceInfo *out) {
     if (r == NULL || out == NULL) {
         return SU_E_INVALID_ARGUMENT;
@@ -3612,6 +3617,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkDeviceSize zero = 0;
     VkCommandBuffer cmd;
+    const int lit = in->scene != NULL && in->scene->struct_size == sizeof *in->scene && in->scene->lit_2d != NULL;
 
     t0 = su_rvk_now_ms();
     if (in->shadow_size != 0u && (in->shadow_size != r->shadow_size || in->shadow_layers != r->shadow_layers)) {
@@ -3656,6 +3662,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     if (in->scene != NULL && in->scene->sprite_2d_count != 0u && !prepare_sprite_storage(r, fr)) {
         return su_rvk_fail(r, SU_E_RESOURCE_LIMIT, "sprite instance buffers or descriptors");
     }
+    if (lit && !su_rvk_lit2d_prepare(r, fr, r->frame_slot, in->scene)) return SU_E_RESOURCE_LIMIT;
     if (!r->offscreen) {
         /* Bounded (SuRenderDesc.acquire_timeout_us): a compositor that stops releasing images (a hidden window
          * without a "suspended" report) must not block the host loop; such a frame is skipped like a minimized one,
@@ -3696,6 +3703,7 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
     su_rvk_record_uploads(r, fr, cmd);
     su_rvk_refresh_materials(r);
     su_rvk_particles_compute(r, fr, cmd, in->scene);
+    if (lit) su_rvk_lit2d_record(r, fr, r->frame_slot, cmd, in->scene);
     n_fxt = in->fx_tex_count < r->max_fx_tex ? in->fx_tex_count : r->max_fx_tex;
     n_fxt -= n_fxt % 3u;
     if (n_fxt > 0u) {
@@ -4035,7 +4043,9 @@ static uint32_t render(SuRenderer *r, const FrameIn *in) {
         su_rvk_scene_draw(r, fr, cmd, n_items, 2, in->scene);
     }
     r->stats.sprites_2d_drawn = r->stats.sprite_2d_draws = 0;
-    if (in->scene != NULL && in->scene->struct_size == sizeof *in->scene && in->scene->sprite_2d_count != 0u) {
+    if (lit) {
+        su_rvk_lit2d_draw(r, r->frame_slot, cmd);
+    } else if (in->scene != NULL && in->scene->struct_size >= SU_RENDER_FRAME_DESC_V14_SIZE && in->scene->sprite_2d_count != 0u) {
         draw_sprites(r, fr, cmd, in->scene, &in->scene_vp);
     }
     if (n_fx > 0u) {
@@ -4460,6 +4470,7 @@ static float vlen(SuVec3f v) {
 
 static int sprites_valid(const SuRenderFrameDesc *f) {
     uint32_t covered = 0;
+    const uint32_t flags = f->struct_size == sizeof *f && f->lit_2d != NULL ? 0xFFF7u : SU_RENDER_2D_FLIP_X | SU_RENDER_2D_FLIP_Y;
     if (f->sprite_2d_count == 0u) return f->sprite_2d_batch_count == 0u;
     if (f->sprites_2d == NULL || f->sprite_2d_batches == NULL ||
         f->sprite_2d_count > SU_RENDER_2D_MAX_SPRITES || f->sprite_2d_batch_count > SU_RENDER_2D_MAX_BATCHES) return 0;
@@ -4481,7 +4492,7 @@ static int sprites_valid(const SuRenderFrameDesc *f) {
         const SuRender2dSprite *s = &f->sprites_2d[i];
         if (!isfinite(s->offset.x) || !isfinite(s->offset.y) || !isfinite(s->offset.z) ||
             !isfinite(s->size[0]) || !isfinite(s->size[1]) || s->size[0] <= 0.0f || s->size[1] <= 0.0f ||
-            !isfinite(s->rotation) || (s->flags & ~(SU_RENDER_2D_FLIP_X | SU_RENDER_2D_FLIP_Y)) != 0u ||
+            !isfinite(s->rotation) || (s->flags & ~flags) != 0u ||
             s->uv_rect[0] > s->uv_rect[2] || s->uv_rect[1] > s->uv_rect[3] || s->tint[3] > 1.0f) return 0;
         for (uint32_t c = 0; c < 4u; c++) {
             if (!(s->uv_rect[c] >= 0.0f && s->uv_rect[c] <= 1.0f) || !isfinite(s->tint[c]) || s->tint[c] < 0.0f) {
@@ -4501,7 +4512,8 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
     SuVec3f up;
     float len;
     if (r == NULL || f == NULL ||
-        (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V13_SIZE &&
+        (f->struct_size != sizeof *f && f->struct_size != SU_RENDER_FRAME_DESC_V14_SIZE &&
+         f->struct_size != SU_RENDER_FRAME_DESC_V13_SIZE &&
          f->struct_size != SU_RENDER_FRAME_DESC_V12_SIZE) ||
         (f->objects == NULL && f->object_count > 0u) ||
         (f->debug_instances == NULL && f->debug_instance_count > 0u) || (f->lines == NULL && f->line_vertex_count > 0u) ||
@@ -4514,8 +4526,13 @@ uint32_t su_render_frame_ex(SuRenderer *r, const SuRenderFrameDesc *f) {
         !isfinite(f->time_seconds) || !(f->camera.fov_y > 0.0f && f->camera.fov_y < 3.1f) || !(f->camera.near_z > 0.0f)) {
         return SU_E_INVALID_ARGUMENT;
     }
-    if (f->struct_size == sizeof *f && !sprites_valid(f)) {
+    if (f->struct_size >= SU_RENDER_FRAME_DESC_V14_SIZE && !sprites_valid(f)) {
         return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid 2D sprite instances, batches or projection");
+    }
+    if (f->struct_size == sizeof *f && f->lit_2d != NULL) {
+        if (!su_rvk_lit2d_valid(f)) return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "invalid lit 2D description");
+        if (f->sprite_2d_count == 0u) return su_rvk_fail(r, SU_E_INVALID_ARGUMENT, "the lit 2D pipeline needs sprites");
+        if (!su_rvk_lit2d_supported(r)) return su_rvk_fail(r, SU_E_UNSUPPORTED_METHOD, "the device cannot run the lit 2D pipeline");
     }
     l = &f->light;
     {
