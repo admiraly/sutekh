@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Half-resolution transport field for the lit 2D pipeline: emission with extinction, height with albedo, and mips.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lit2d.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push { ivec4 p; } pc; // mip level
+layout(set = 0, binding = 13, rgba16f) uniform image2D i_emit[5];
+layout(set = 0, binding = 14, rgba16f) uniform image2D i_shape[5];
+
+void put(int level, ivec2 p, vec4 e, vec4 s) {
+    if (level == 0) { imageStore(i_emit[0], p, e); imageStore(i_shape[0], p, s); }
+    else if (level == 1) { imageStore(i_emit[1], p, e); imageStore(i_shape[1], p, s); }
+    else if (level == 2) { imageStore(i_emit[2], p, e); imageStore(i_shape[2], p, s); }
+    else if (level == 3) { imageStore(i_emit[3], p, e); imageStore(i_shape[3], p, s); }
+    else { imageStore(i_emit[4], p, e); imageStore(i_shape[4], p, s); }
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), dim = ivec2(u.scene_dim.xy) / 2;
+    int level = pc.p.x;
+    if (level > 0) {
+        ivec2 d = max(dim >> level, 1), up = max(dim >> (level - 1), 1) - 1;
+        if (any(greaterThanEqual(p, d))) return;
+        vec4 e = vec4(0), s = vec4(0);
+        for (int k = 0; k < 4; k++) {
+            ivec2 q = min(p * 2 + ivec2(k & 1, k >> 1), up);
+            e += texelFetch(t_field[0], q, level - 1);
+            s += texelFetch(t_field[1], q, level - 1);
+        }
+        put(level, p, e * 0.25, s * 0.25);
+        return;
+    }
+    if (any(greaterThanEqual(p, dim))) return;
+    vec3 emit = vec3(0), alb = vec3(0);
+    float h = 0.0, ext = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 q = p * 2 + ivec2(k & 1, k >> 1);
+        emit += max(texelFetch(t_scene[2], q, 0).rgb, vec3(0));
+        alb += texelFetch(t_scene[0], q, 0).rgb;
+        float z = texelFetch(t_scene[1], q, 0).z;
+        h = max(h, z);
+        // Rock and walls stop light. Machines let part of it pass so lamps set into them still reach the ground.
+        ext += z > 1.05 ? 1.6 : z > 0.25 ? 0.10 * z : 0.0;
+    }
+    emit *= 0.25;
+    alb *= 0.25;
+    ext *= 0.25;
+    vec2 w = u.scene.xy + (vec2(p) + 0.5) * 2.0 * u.scene.w;
+    vec3 back = vec3(0);
+    if (u.misc.y != 0) { // light that landed here in the previous frame bounces on
+        vec2 uv = (w - u.view.xy) / u.view.zw, m = min(uv, 1.0 - uv);
+        float inside = smoothstep(0.0, 0.03, min(m.x, m.y));
+        if (inside > 0.0) back = min(textureLod(t_light[0], uv, 0.0).rgb, vec3(6.0)) * inside * alb * u.gi.y;
+    }
+    float l = max(emit.r, max(emit.g, emit.b));
+    emit *= min(1.0, 14.0 / max(l, 1e-4));
+    put(0, p, vec4(emit + back, ext + u.gi.z * 2.0 * u.scene.w), vec4(h, alb));
+}

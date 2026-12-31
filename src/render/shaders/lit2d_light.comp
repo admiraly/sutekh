@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 admiraly
+// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// Half-resolution lighting: lamps, cones and the sun with height-field shadows, ambient occlusion and the indirect field.
+// The result is an irradiance vector per colour channel, so full-resolution normals keep every light's direction.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lit2d.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D i_light[4];
+
+shared uint s_count;
+shared uint s_list[64];
+shared uint s_pad;
+
+float height_at(vec2 w, float lod) { return textureLod(t_field[1], scene_uv(w), lod).x; }
+
+float shadow(vec2 w, float h, vec2 to, float dist, float lamp, float inner) {
+    float end = dist - inner;
+    if (end < 0.06) return 1.0;
+    int steps = clamp(int(end * 4.5), 5, 34);
+    vec2 d = to / dist;
+    float vis = 1.0, z0 = h + 0.03;
+    for (int i = 0; i < steps; i++) {
+        float t = (float(i) + 0.5) / float(steps) * end;
+        float ray = mix(z0, lamp, t / dist);
+        float over = height_at(w + d * t, clamp(log2(0.5 + t * 0.55), 0.0, 2.5)) - ray;
+        float soft = 0.06 + 0.05 * t;
+        vis = min(vis, 1.0 - smoothstep(-soft * 0.3, soft, over));
+        if (vis < 0.01) return 0.0;
+    }
+    return vis;
+}
+
+float sun_shadow(vec2 w, float h, vec3 l, float soft) {
+    float slope = l.z / max(length(l.xy), 1e-3), reach = min((1.55 - h) / max(slope, 0.08), 6.0);
+    if (reach <= 0.0) return 1.0;
+    vec2 d = normalize(l.xy);
+    int steps = clamp(int(reach * 7.0), 6, 30);
+    float vis = 1.0;
+    for (int i = 0; i < steps; i++) {
+        float t = (float(i) + 0.6) / float(steps) * reach;
+        float over = height_at(w + d * t, clamp(t * soft * 2.0, 0.0, 2.5)) - (h + 0.03 + t * slope);
+        float pen = 0.05 + t * soft * 0.35;
+        vis = min(vis, 1.0 - smoothstep(-pen * 0.3, pen, over));
+        if (vis < 0.01) return 0.0;
+    }
+    return vis;
+}
+
+float occlusion(vec2 w, float h) {
+    float o = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float a = TAU * (float(i) + 0.25) / 8.0;
+        vec2 d = vec2(cos(a), sin(a));
+        float near = height_at(w + d * 0.14, 0.0) - h, mid = height_at(w + d * 0.38, 1.0) - h, far = height_at(w + d * 0.95, 2.0) - h;
+        o += clamp(near / 0.22, 0.0, 1.0) * 0.45 + clamp(mid / 0.6, 0.0, 1.0) * 0.35 + clamp(far / 1.2, 0.0, 1.0) * 0.30;
+    }
+    return clamp(1.0 - o / 8.0 * u.ambient.w, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), dim = (ivec2(u.screen.xy) + 1) / 2;
+    if (gl_LocalInvocationIndex == 0u) {
+        vec2 c = screen_to_world((vec2(gl_WorkGroupID.xy) * 8.0 + 4.0) * 2.0);
+        float r = length(8.0 * u.screen.zw * u.view.zw) + 0.05;
+        uint n = 0u;
+        for (int i = 0; i < u.misc.x && n < 64u; i++) {
+            if (length(lights[i].pos.xy - c) < lights[i].pos.w + r) s_list[n++] = uint(i);
+        }
+        s_count = n;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (any(greaterThanEqual(p, dim))) return;
+    ivec2 full = min(p * 2 + 1, ivec2(u.screen.xy) - 1);
+    vec2 w = screen_to_world(vec2(p * 2 + 1));
+    vec4 shape = texelFetch(t_view[1], full, 0);
+    float h = shape.z;
+    vec3 lz = vec3(0), lx = vec3(0), ly = vec3(0), air = vec3(0);
+    for (uint i = 0u; i < s_count; i++) {
+        Light l = lights[s_list[i]];
+        vec2 to = l.pos.xy - w;
+        float dist = length(to), x = dist / l.pos.w;
+        if (x >= 1.0) continue;
+        float fade = 1.0 - x * x, att = fade * fade / (1.0 + 5.0 * x * x);
+        float cone = 1.0;
+        if (l.cone.z > -1.0) {
+            float c = dot(-to / max(dist, 1e-3), l.cone.xy);
+            cone = smoothstep(l.cone.z, l.cone.w, c);
+            cone = mix(cone, 1.0, smoothstep(0.55, 0.15, dist));
+            if (cone <= 0.0) continue;
+        }
+        float vis = shadow(w, h, to, max(dist, 1e-3), l.pos.z, l.color.w);
+        vec3 e = l.color.rgb * (att * cone * vis);
+        vec3 dir = normalize(vec3(to, max(l.pos.z - h, 0.25) + 0.30 * dist));
+        lz += e * dir.z;
+        lx += e * dir.x;
+        ly += e * dir.y;
+        air += e * (l.cone.z > -1.0 ? 1.0 : 0.45);
+    }
+    float sun = 1.0;
+    if (lum(u.sun_color.rgb) > 0.0005) {
+        sun = sun_shadow(w, h, u.sun_dir.xyz, u.sun_dir.w);
+        vec3 e = u.sun_color.rgb * sun;
+        lz += e * u.sun_dir.z;
+        lx += e * u.sun_dir.x;
+        ly += e * u.sun_dir.y;
+        air += e * u.sun_color.w;
+    }
+    // indirect light; tall surfaces look past their own edge
+    vec2 out_w = w + shape.xy * min(h, 1.0) * 0.35;
+    vec2 uv = scene_uv(out_w);
+    vec3 f = textureLod(t_fluence[0], uv, 0.0).rgb * u.gi.x;
+    vec3 fx = textureLod(t_fluence[1], uv, 0.0).rgb * u.gi.x, fy = textureLod(t_fluence[2], uv, 0.0).rgb * u.gi.x;
+    lz += f * 0.80;
+    lx += fx * 1.5;
+    ly += fy * 1.5;
+    air += f * u.gi.w;
+    imageStore(i_light[0], p, vec4(lz, occlusion(w, h)));
+    imageStore(i_light[1], p, vec4(lx, sun));
+    // fog banks and whiteout streamers are soft: half resolution is plenty
+    float t = u.time.x, bank = 0.0, veil = 0.0;
+    if (u.fog.a > 0.0) {
+        vec2 q = w * u.fog_flow.x - u.fog_flow.yz * t * u.fog_flow.x;
+        bank = 0.45 + 1.25 * smoothstep(0.28, 0.75, fbm(q * 2.1 + fbm(q) * 1.6 + 11.0));
+    }
+    if (int(u.weather.x) == 1 && u.weather.y > 1.0) {
+        vec2 dir = normalize(u.weather.zw + 1e-4), q = vec2(dot(w, dir), dot(w, vec2(-dir.y, dir.x)));
+        float flow = t * length(u.weather.zw);
+        float band = fbm(vec2(q.x * 0.16 - flow * 0.20, q.y * 0.85)) * 0.65 + 0.35 * fbm(vec2(q.x * 0.45 - flow * 0.5, q.y * 2.1));
+        veil = smoothstep(0.38, 0.80, band);
+    }
+    imageStore(i_light[2], p, vec4(ly, veil));
+    imageStore(i_light[3], p, vec4(air, bank));
+}

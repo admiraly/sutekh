@@ -1109,6 +1109,41 @@ void su_hud_rect(SuHud *h, float x, float y, float w, float hgt, uint32_t rgba) 
     hud_quad(h, x, y, x + w, y + hgt, u, v, u, v, rgba);
 }
 
+void su_hud_line(SuHud *h, float x0, float y0, float x1, float y1, float thickness, uint32_t rgba) {
+    float dx, dy, len, nx, ny, u, v;
+    SuHudVertex q[4];
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    int i;
+    if (h == NULL || h->v == NULL || !isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
+        !isfinite(thickness) || thickness <= 0.0f) {
+        return;
+    }
+    dx = x1 - x0;
+    dy = y1 - y0;
+    len = hypotf(dx, dy);
+    if (len <= 1e-4f) {
+        return;
+    }
+    if (h->count > h->cap || h->cap - h->count < 6u) {
+        h->dropped++;
+        return;
+    }
+    nx = (-dy / len) * (thickness * 0.5f);
+    ny = (dx / len) * (thickness * 0.5f);
+    u = (15.0f * SU_FONT_CELL + 4.0f) / (float)SU_FONT_ATLAS_W;
+    v = (5.0f * SU_FONT_CELL + 4.0f) / (float)SU_FONT_ATLAS_H;
+    q[0].pos[0] = x0 + nx, q[0].pos[1] = y0 + ny, q[0].uv[0] = u, q[0].uv[1] = v;
+    q[1].pos[0] = x1 + nx, q[1].pos[1] = y1 + ny, q[1].uv[0] = u, q[1].uv[1] = v;
+    q[2].pos[0] = x1 - nx, q[2].pos[1] = y1 - ny, q[2].uv[0] = u, q[2].uv[1] = v;
+    q[3].pos[0] = x0 - nx, q[3].pos[1] = y0 - ny, q[3].uv[0] = u, q[3].uv[1] = v;
+    for (i = 0; i < 4; i++) {
+        q[i].rgba = rgba;
+    }
+    for (i = 0; i < 6; i++) {
+        h->v[h->count++] = q[order[i]];
+    }
+}
+
 float su_hud_text(SuHud *h, float x, float y, float scale, uint32_t rgba, const char *text) {
     float cx = x;
     float cy = y;

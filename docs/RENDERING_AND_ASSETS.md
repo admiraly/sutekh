@@ -264,6 +264,12 @@ optional sun/shadow lighting. No volumes means no change to existing frames.
 See [Analytic haze volumes](ANALYTIC_HAZE.md) for parameters, ordering, precision,
 reference integration and the repeatable offscreen benchmark.
 
+### 2.4 Lit 2D sprites
+
+`SuRenderFrameDesc.lit_2d` lights a frame's 2D sprites: glow with area shadows, lamps, cones and sun with height-field
+shadows, a procedural ground, fog, water and weather. NULL means no change to existing frames.
+See [Lit 2D sprites](LIT_2D.md) for the input, the method, its limits and the device requirements.
+
 ## 3. Shader/pipeline edits
 
 Shader source is an asset with explicit include dependencies and compiler/target/resource-layout fingerprints. Compile only affected variants using an established compiler adapter. Prepare driver pipelines away from the render-critical path. Keep the last compatible pipeline active until the new one is ready; use a documented fallback when an interface change makes that impossible.

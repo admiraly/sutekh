@@ -216,6 +216,8 @@ static void run(SuRenderer *r, const SuAssetPak *pak, uint32_t flags, const char
     SuOutdoorStats st;
     float bones[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     float where, moved, sphere[4];
+    void *old;
+    SuRender2dLit lit;
     uint32_t n, i;
     char message[256];
     memset(&d, 0, sizeof d);
@@ -308,6 +310,24 @@ static void run(SuRenderer *r, const SuAssetPak *pak, uint32_t flags, const char
     n = blob(0, &where);
     CHECK(n > 200u && fabsf(where - 160.0f) < 6.0f);
     CHECK(su_outdoor_stats(o, &st) == SU_OK && st.instances == 1u && st.draws == 1u && st.ground_squares > 0u);
+
+    /* an API 17 description ends before lit_2d; nothing past its end may be read */
+    f.struct_size = SU_RENDER_FRAME_DESC_V17_SIZE;
+    old = malloc(SU_RENDER_FRAME_DESC_V17_SIZE);
+    CHECK(old != NULL);
+    if (old != NULL) {
+        memcpy(old, &f, SU_RENDER_FRAME_DESC_V17_SIZE);
+        shoot(r, old, 3);
+        CHECK(blob(0, &where) > 200u && fabsf(where - 160.0f) < 6.0f);
+        free(old);
+    }
+    f.struct_size = sizeof f;
+    /* the outdoor scene replaces the sprites, so their lighting is ignored, even one that is not valid */
+    memset(&lit, 0, sizeof lit);
+    f.lit_2d = &lit;
+    shoot(r, &f, 3);
+    CHECK(blob(0, &where) > 200u && fabsf(where - 160.0f) < 6.0f);
+    f.lit_2d = NULL;
 
     /* hidden, it is gone */
     post.flags = SU_OUTDOOR_HIDDEN;

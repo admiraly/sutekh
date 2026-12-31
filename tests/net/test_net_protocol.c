@@ -730,6 +730,68 @@ static void test_ring_wrap_bye_and_zero_alloc(void) {
     su_net_session_destroy(s1);
 }
 
+static void test_peer_detach_rejoin_and_compression(void) {
+    PairBus bus;
+    PairEnd e0 = {&bus, 0u};
+    PairEnd e1 = {&bus, 1u};
+    SuNetTransport tr0 = {pair_send, pair_recv, &e0};
+    SuNetTransport tr1 = {pair_send, pair_recv, &e1};
+    SuNetSessionDesc d0 = make_desc(0u, 2u, tr0);
+    SuNetSessionDesc d1 = make_desc(1u, 2u, tr1);
+    SuNetSession *s0 = NULL;
+    SuNetSession *s1 = NULL;
+    SuNetPeerInfo pi;
+    SuNetAddr rejoin_addr;
+    uint8_t raw[4096];
+    uint8_t cmp[4608];
+    uint8_t out[4096];
+    size_t cmp_len = 0u;
+    size_t out_len = 0u;
+    uint32_t i;
+
+    memset(&bus, 0, sizeof bus);
+    CHECK(su_net_session_create(&d0, &s0) == SU_OK);
+    CHECK(su_net_session_create(&d1, &s1) == SU_OK);
+    for (i = 0u; i < 4u && (!su_net_is_ready(s0) || !su_net_is_ready(s1)); i++) {
+        CHECK(su_net_poll(s0) == SU_OK);
+        CHECK(su_net_poll(s1) == SU_OK);
+    }
+    CHECK(su_net_is_ready(s0) == 1u);
+
+    /* Detach peer 1 -> host stays ready with remaining online peers (0 others) and peer 1 is disconnected. */
+    CHECK(su_net_peer_detach(s0, 1u) == SU_OK);
+    CHECK(su_net_peer_info(s0, 1u, &pi) == SU_OK && pi.status == SU_NET_PEER_DISCONNECTED);
+    CHECK(su_net_is_ready(s0) == 1u);
+
+    /* Re-attach peer 1 via rejoin -> transitions to CONNECTING so host waits until handshake finishes. */
+    memset(&rejoin_addr, 0, sizeof rejoin_addr);
+    rejoin_addr.family = SU_NET_AF_NONE;
+    rejoin_addr.peer_tag = 1u;
+    CHECK(su_net_peer_rejoin(s0, 1u, &rejoin_addr, 10u) == SU_OK);
+    CHECK(su_net_peer_info(s0, 1u, &pi) == SU_OK && pi.status == SU_NET_PEER_CONNECTING);
+    CHECK(su_net_is_ready(s0) == 0u);
+    su_net_session_destroy(s0);
+    su_net_session_destroy(s1);
+
+    /* Compression roundtrip: repetitive grid-like snapshot data shrinks drastically. */
+    memset(raw, 0, sizeof raw);
+    for (i = 0u; i < 512u; i++) {
+        raw[1024u + i] = (uint8_t)((i * 7u) & 0xFFu);
+    }
+    for (i = 0u; i < 256u; i++) {
+        raw[2048u + i] = raw[1024u + (i % 32u)];
+    }
+    CHECK(su_net_compress_bound(sizeof raw) <= sizeof cmp);
+    CHECK(su_net_compress(raw, sizeof raw, cmp, sizeof cmp, &cmp_len) == SU_OK);
+    CHECK(cmp_len < sizeof raw / 3u);
+    CHECK(su_net_decompress(cmp, cmp_len, out, sizeof out, &out_len) == SU_OK);
+    CHECK(out_len == sizeof raw && memcmp(raw, out, sizeof raw) == 0);
+
+    /* Corrupted magic rejected. */
+    cmp[0] ^= 0xFFu;
+    CHECK(su_net_decompress(cmp, cmp_len, out, sizeof out, &out_len) == SU_E_PARSE);
+}
+
 int main(void) {
     test_creation_validation();
     test_malformed_and_schema_rejection();
@@ -738,6 +800,7 @@ int main(void) {
     test_udp_transport(SU_NET_AF_IPV6);
     test_single_frame_recovery();
     test_ring_wrap_bye_and_zero_alloc();
+    test_peer_detach_rejoin_and_compression();
 #ifndef SU_TEST_WRAP_ALLOC
     printf("note: allocation counting not built in (non-Linux or ASan)\n");
 #endif
